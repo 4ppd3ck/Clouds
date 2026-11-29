@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -24,6 +25,8 @@ type Options struct {
 	Project     string // GCP project ("" -> env / metadata)
 	ConfigPath  string // optional explicit Clouds config path
 	DownloadDir string // where `g` downloads go ("" -> ~/Downloads/clouds)
+	SshUser     string // default login name for `x` ("" -> ask every time)
+	SshKey      string // default key path for `x` ("" -> agent / ssh config)
 	Demo        bool   // browse built-in sample data (no credentials)
 	AllRegions  bool   // AWS: scan every enabled region, not just the configured one
 }
@@ -41,6 +44,29 @@ type Download struct {
 	Run   DownloadFunc
 }
 
+// ExecSpec is an external command the TUI hands the terminal to: the UI
+// suspends itself (tea.ExecProcess), runs Cmd interactively, and resumes once
+// it exits. Title is the one-line description shown in the status bar.
+type ExecSpec struct {
+	Title string
+	Cmd   *exec.Cmd
+}
+
+// ConnectFunc prepares the external command that opens a session on a
+// resource. user and key are the prompted login name and key path; empty
+// means "use the local ssh defaults". returned errors are shown verbatim in
+// the status bar as the reason the connection cannot start.
+type ConnectFunc func(ctx context.Context, user, key string) (*ExecSpec, error)
+
+// Connect marks a resource as connectable from the resource view. NeedAuth
+// prompts for a login name and key path first (plain ssh); false connects
+// directly (gcloud, Session Manager).
+type Connect struct {
+	Label    string // short method name shown in status text, e.g. "ssh", "ssm"
+	NeedAuth bool   // ask for login name and key path before connecting
+	Prepare  ConnectFunc
+}
+
 // SubFunc lazily loads the resources nested under one (S3 objects, ECS
 // services, log events, ...). The TUI drills down with Enter.
 type SubFunc func(ctx context.Context, opts Options) ([]Resource, error)
@@ -56,6 +82,8 @@ type Resource struct {
 	Detail   string // extra text shown on Enter
 	Sub      SubFunc
 	Download *Download
+	Ssh      *Connect // `x` — shell access (ssh, gcloud compute ssh)
+	Ssm      *Connect // `X` — AWS Systems Manager Session Manager
 }
 
 // Field returns the value for key, or "" if absent.

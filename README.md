@@ -22,6 +22,7 @@ No venv, no pip, no runtime dependencies — build once, run anywhere.
 - [The command bar](#the-command-bar)
 - [Services](#services)
 - [Downloading objects](#downloading-objects)
+- [Connecting to instances](#connecting-to-instances)
 - [Configuration](#configuration)
 - [Authentication](#authentication)
 - [Building from source](#building-from-source)
@@ -101,6 +102,8 @@ clouds --version
 | `r` | refresh the current view |
 | `d` | open the selected resource in the web console |
 | `g` | download the selected S3/GCS object (folder markers: recursive) |
+| `x` | connect — ssh to the selected EC2/GCE instance (asks for a login name and key; GCE uses `gcloud compute ssh`) |
+| `X` | connect — AWS Session Manager on the selected EC2 instance |
 | `y` | copy the selected resource name to the clipboard |
 | `?` | help |
 | arrows / pgup / pgdn / mouse | navigate and scroll |
@@ -166,6 +169,50 @@ Press `g` on an S3 or GCS object row:
 
 ![Objects inside an S3 bucket; a folder marker downloads the whole prefix recursively](docs/screenshot-s3-objects.png)
 
+## Connecting to instances
+
+Press `x` on an EC2 instance or GCE VM to open a shell on it from the resource
+view. The TUI suspends, the session runs directly in your terminal, and the
+browser redraws when the session ends.
+
+- **EC2 — ssh.** Clouds asks once for a login name and a key path (`enter`
+  confirms, `ctrl+u` clears, `esc` cancels) and runs your local ssh client:
+  `ssh -o ConnectTimeout=10 [-i key] user@host`. The public IP is used when the
+  instance has one, otherwise the private IP — reachable only from inside the
+  VPC or over a VPN. Key contents are never read, uploaded, or stored; only
+  the path is passed to ssh.
+- **EC2 — Session Manager (`X`).** Starts an SSM session with your AWS
+  identity and hands it to the official `session-manager-plugin` (no AWS CLI
+  required). The instance must run the SSM Agent with a managed instance
+  profile (`AmazonSSMManagedInstanceCore`), and your identity needs
+  `ssm:StartSession` and `ssmmessages` permissions.
+- **GCE — `gcloud compute ssh`.** Runs the Google Cloud CLI, which handles the
+  login itself (OS Login or metadata keys — no prompt). Without an external IP
+  the connection goes through an Identity-Aware Proxy tunnel
+  (`--tunnel-through-iap`).
+
+The prompted login name and key path are saved as `ssh-user` and `ssh-key` in
+the config file and prefill the prompt next time; clear the fields with
+`ctrl+u` before pressing `enter` to fall back to ssh's own defaults (agent,
+`~/.ssh/config`).
+
+When a connection cannot start, the status bar says exactly why:
+
+| Reason | What to do |
+|--------|------------|
+| `instance is stopped — start it before connecting` | start the instance first (its console: `d`) |
+| `no reachable address …` | no public or private IP; try Session Manager (`X`) |
+| `key file not found: …` | check the path you entered |
+| `ssh client not found in PATH` | install OpenSSH |
+| `session-manager-plugin not found in PATH` | install the AWS Session Manager plugin |
+| `gcloud CLI not found in PATH` | install the Google Cloud CLI, then `gcloud auth application-default login` |
+| `instance is not SSM-managed …` | enable the SSM Agent and attach a managed instance profile |
+| `AWS identity lacks ssm:StartSession …` | grant SSM session permissions to your identity |
+
+In `--demo` mode connecting opens a local demo shell with a banner, so the
+whole flow works without a cloud account; the stopped demo instances show the
+real failure reasons.
+
 ## Configuration
 
 ### Flags
@@ -200,6 +247,8 @@ profile = prod
 region = us-west-2
 project = my-gcp-project
 download-dir = /data/s3
+ssh-user = ubuntu
+ssh-key = ~/.ssh/prod-key
 all-regions = false
 demo = false
 ```
@@ -328,6 +377,8 @@ Two more details the scripts take care of on your behalf:
 | GCP `no GCP project` | Pass `--project` or set `GOOGLE_CLOUD_PROJECT` |
 | GCP auth errors | `gcloud auth application-default login`, then retry |
 | `y` does nothing on Linux | Clipboard needs `wl-copy` (Wayland), `xclip` or `xsel` installed |
+| `session-manager-plugin not found` when connecting (`X`) | Install the AWS Session Manager plugin — see https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html |
+| `gcloud CLI not found in PATH` when connecting | Install from https://cloud.google.com/sdk, then `gcloud auth application-default login` |
 | Garbled or uncoloured output | Use a 256-colour terminal — Windows Terminal, iTerm2, or a modern Linux terminal |
 | `go` not found | Install from https://go.dev/dl, or via `winget` / `apt` / `brew` |
 | An empty view where you expected rows | Some services return nothing without a region, project or permission; check the status line for the error, and `--all-regions` for regional AWS services |

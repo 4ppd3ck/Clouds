@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -215,6 +216,12 @@ func (g *GCP) fetchGCE(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 						{Key: "INTERNAL IP", Value: inten},
 					},
 					Console: fmt.Sprintf("https://console.cloud.google.com/compute/instancesDetail/zones/%s/instances/%s?project=%s", zone, i.Name, p),
+					Ssh: &cloud.Connect{
+						Label: "gcloud ssh",
+						Prepare: func(ctx context.Context, user, key string) (*cloud.ExecSpec, error) {
+							return prepareGcloudSsh(i.Name, zone, p, ext, i.Status)
+						},
+					},
 				})
 			}
 		}
@@ -223,6 +230,26 @@ func (g *GCP) fetchGCE(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 		return nil, err
 	}
 	return out, nil
+}
+
+// prepareGcloudSsh shells out to the Google Cloud CLI, which handles the
+// login itself (OS Login or metadata keys) — no login name or key path is
+// asked for here, and clouds never sees either. Without an external IP the
+// connection goes through the Identity-Aware Proxy tunnel.
+func prepareGcloudSsh(name, zone, project, ext, status string) (*cloud.ExecSpec, error) {
+	if err := checkInstanceState(status); err != nil {
+		return nil, err
+	}
+	if _, err := exec.LookPath("gcloud"); err != nil {
+		return nil, fmt.Errorf("gcloud CLI not found in PATH — install it (cloud.google.com/sdk) and run: gcloud auth application-default login")
+	}
+	args := []string{"compute", "ssh", name, "--zone", zone, "--project", project}
+	title := fmt.Sprintf("gcloud compute ssh %s (%s)", name, zone)
+	if ext == "" || ext == "-" {
+		args = append(args, "--tunnel-through-iap")
+		title += " (no external IP — tunneling through IAP)"
+	}
+	return &cloud.ExecSpec{Title: title, Cmd: exec.Command("gcloud", args...)}, nil
 }
 
 func (g *GCP) fetchGCS(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {

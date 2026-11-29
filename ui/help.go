@@ -31,6 +31,9 @@ func helpContent(catalogs []cloud.Provider) string {
   r            refresh the current view
   d            open the selected resource in the web console
   g            download the selected S3/GCS object to disk (folders: recursive)
+  x            connect — ssh to the selected EC2/GCE instance (asks for login
+               name and key path; gcloud compute ssh on GCE)
+  X            connect — AWS Session Manager on the selected EC2 instance
   y            copy the selected resource name to the clipboard
   Lists keep NAME first; object lists label the second column SIZE, other lists use ID.
   Service-specific fields follow; enter opens the full resource details.

@@ -5,16 +5,6 @@ area, not by delivery date; scope and priority may change as Clouds evolves.
 
 ## Planned
 
-### Connect to compute instances
-
-- Add SSH access to EC2 instances from the resource view, using a local SSH
-  client and user-selected login name/key. Never upload or store private keys.
-- Add AWS Systems Manager Session Manager access where the instance and AWS
-  identity are configured for it.
-- Add `gcloud compute ssh` access for Google Compute Engine instances.
-- Show clear reasons when a connection cannot start, such as no reachable
-  address, missing local key, unavailable SSH client, or missing SSM setup.
-
 ### Logs and operations
 
 - Add live log following for CloudWatch Logs and Google Cloud Logging.
@@ -40,6 +30,12 @@ area, not by delivery date; scope and priority may change as Clouds evolves.
 
 ## Recently completed
 
+- Connect to compute instances from the resource view: ssh to EC2 with a local
+  client and user-selected login name/key (key contents are never read or
+  stored), AWS Session Manager where the instance and identity are configured
+  for it, and `gcloud compute ssh` for Compute Engine VMs. The status bar
+  explains exactly why a connection cannot start — no reachable address,
+  missing local key, unavailable client, or missing SSM setup.
 - Add a Connect/Auth screen with AWS and GCP credential status and recovery
   guidance.
 - Let users choose and save the download folder.

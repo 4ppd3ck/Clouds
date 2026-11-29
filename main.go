@@ -67,6 +67,8 @@ func main() {
 		Project:     strOpt(*project, fileCfg.Project),
 		ConfigPath:  *configPath,
 		DownloadDir: strOpt(*downloadDir, fileCfg.DownloadDir),
+		SshUser:     fileCfg.SshUser,
+		SshKey:      fileCfg.SshKey,
 		Demo:        boolOpt("demo", *demo, fileCfg.Demo),
 		AllRegions:  boolOpt("all-regions", *allRegions, fileCfg.AllRegions),
 	}

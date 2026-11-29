@@ -77,6 +77,25 @@ func demoEC2(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) 
 				{Key: "AZ", Value: r.az}, {Key: "LAUNCHED", Value: launched},
 			},
 			Console: "https://console.aws.amazon.com/ec2/home",
+			Ssh: &cloud.Connect{
+				Label:    "ssh",
+				NeedAuth: true,
+				Prepare: func(ctx context.Context, user, key string) (*cloud.ExecSpec, error) {
+					if _, _, err := buildSsh(r.state, r.pub, r.priv, user, key); err != nil {
+						return nil, err
+					}
+					return demoSession("ssh", r.name, r.id), nil
+				},
+			},
+			Ssm: &cloud.Connect{
+				Label: "ssm",
+				Prepare: func(ctx context.Context, user, key string) (*cloud.ExecSpec, error) {
+					if err := checkInstanceState(r.state); err != nil {
+						return nil, err
+					}
+					return demoSession("ssm", r.name, r.id), nil
+				},
+			},
 		})
 	}
 	return out, nil
@@ -346,6 +365,15 @@ func demoGCE(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) 
 				{Key: "INTERNAL IP", Value: r.inten},
 			},
 			Console: "https://console.cloud.google.com/compute/instances",
+			Ssh: &cloud.Connect{
+				Label: "gcloud ssh",
+				Prepare: func(ctx context.Context, user, key string) (*cloud.ExecSpec, error) {
+					if err := checkInstanceState(r.status); err != nil {
+						return nil, err
+					}
+					return demoSession("gcloud ssh", r.name, fmt.Sprintf("%d", 1000+i)), nil
+				},
+			},
 		})
 	}
 	return out, nil

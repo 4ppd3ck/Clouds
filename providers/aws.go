@@ -5,9 +5,11 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -28,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqsTypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"clouds/cloud"
@@ -304,11 +307,61 @@ func (a *AWS) fetchEC2(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 						{Key: "LAUNCHED", Value: launched},
 					},
 					Console: fmt.Sprintf("https://console.aws.amazon.com/ec2/home?region=%s#InstanceDetails:instanceId=%s", a.region(), id),
+					Ssh: &cloud.Connect{
+						Label:    "ssh",
+						NeedAuth: true,
+						Prepare: func(ctx context.Context, user, key string) (*cloud.ExecSpec, error) {
+							return prepareSsh(state, pub, priv, user, key)
+						},
+					},
+					Ssm: &cloud.Connect{
+						Label: "ssm",
+						Prepare: func(ctx context.Context, user, key string) (*cloud.ExecSpec, error) {
+							return prepareSsm(ctx, a, id, state)
+						},
+					},
 				})
 			}
 		}
 	}
 	return out, nil
+}
+
+// prepareSsh builds the local ssh command for one EC2 instance after the
+// shared preflight checks (state, reachable address, ssh client, key file).
+func prepareSsh(state, pub, priv, user, key string) (*cloud.ExecSpec, error) {
+	args, title, err := buildSsh(state, pub, priv, user, key)
+	if err != nil {
+		return nil, err
+	}
+	return &cloud.ExecSpec{Title: title, Cmd: exec.Command("ssh", args...)}, nil
+}
+
+// prepareSsm starts an SSM Session Manager session for one EC2 instance and
+// hands it to the official session-manager-plugin, so no AWS CLI is needed.
+// The session document (including the one-time token) travels only in the
+// child process arguments — it is never logged or stored, and clouds never
+// touches private keys.
+func prepareSsm(ctx context.Context, a *AWS, id, state string) (*cloud.ExecSpec, error) {
+	if err := checkInstanceState(state); err != nil {
+		return nil, err
+	}
+	if _, err := exec.LookPath("session-manager-plugin"); err != nil {
+		return nil, fmt.Errorf("session-manager-plugin not found in PATH — install the AWS Session Manager plugin (docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)")
+	}
+	out, err := ssm.NewFromConfig(a.cfg).StartSession(ctx, &ssm.StartSessionInput{Target: aws.String(id)})
+	if err != nil {
+		return nil, ssmStartError(err)
+	}
+	doc, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	region := a.region()
+	return &cloud.ExecSpec{
+		Title: fmt.Sprintf("ssm session on %s (%s)", id, region),
+		Cmd:   exec.Command("session-manager-plugin", string(doc), region, "StartSession"),
+	}, nil
 }
 
 func (a *AWS) fetchS3(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {

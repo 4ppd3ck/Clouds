@@ -43,6 +43,8 @@ const (
 	modeCommand
 	modeFilter
 	modeDownloadDir
+	modeSshUser
+	modeSshKey
 )
 
 type viewState struct {
@@ -89,6 +91,13 @@ type dlDoneMsg struct {
 	err  error
 }
 
+// execMsg hands a provider-prepared command to the renderer: bubbletea
+// suspends the TUI, runs the process interactively, and resumes on exit.
+type execMsg struct {
+	spec  cloud.ExecSpec
+	label string // method name for the completion status, e.g. "ssh", "ssm"
+}
+
 type spinnerTickMsg struct{}
 
 // cachedView is one fetched result kept for cacheTTL, keyed by viewID.
@@ -117,6 +126,11 @@ type Model struct {
 	mode   mode
 	detail cloud.Resource
 
+	pendingConnect cloud.Resource // row waiting at the ssh login prompt
+	pendingMethod  *cloud.Connect // method it will connect with
+	sshUser        string         // prompted login name (prefill + saved default)
+	sshKey         string         // prompted key path
+
 	status    string
 	statusErr bool
 	loading   bool
@@ -141,6 +155,7 @@ func NewModel(opts cloud.Options, impls []providers.Impl) Model {
 		providerErrors: make(map[string]providerFailure),
 		status:         "starting…",
 	}
+	m.sshUser, m.sshKey = opts.SshUser, opts.SshKey
 	for _, impl := range impls {
 		m.catalogs = append(m.catalogs, impl.Catalog())
 		m.connections = append(m.connections, providers.ConnectionInfo{Provider: impl.ID(), State: "checking", Summary: "checking credentials…"})
@@ -351,6 +366,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case execMsg:
+		// Suspend the TUI, run the session interactively, repaint after.
+		m.setStat(msg.spec.Title, false)
+		return m, tea.ExecProcess(msg.spec.Cmd, func(err error) tea.Msg {
+			if err != nil {
+				return statusMsg{msg: fmt.Sprintf("%s session failed: %v", msg.label, err), isErr: true}
+			}
+			return statusMsg{msg: fmt.Sprintf("%s session ended", msg.label)}
+		})
+
 	case spinnerTickMsg:
 		if m.loading {
 			m.spinIdx++
@@ -466,6 +491,22 @@ func (m *Model) updateList(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		return m.startDownload(r)
+	case "x":
+		r, ok := m.selected()
+		if !ok {
+			return nil
+		}
+		return m.beginConnect(r, r.Ssh)
+	case "X":
+		r, ok := m.selected()
+		if !ok {
+			return nil
+		}
+		if r.Ssm == nil {
+			m.setStat("Session Manager is only available for EC2 instances", true)
+			return nil
+		}
+		return m.connect(r, r.Ssm, "", "")
 	case "s":
 		return m.actionSort()
 	case "S":
@@ -543,6 +584,14 @@ func (m *Model) updateDetail(msg tea.KeyMsg) tea.Cmd {
 		return copyCmd(m.detail.Name)
 	case "g":
 		return m.startDownload(m.detail)
+	case "x":
+		return m.beginConnect(m.detail, m.detail.Ssh)
+	case "X":
+		if m.detail.Ssm == nil {
+			m.setStat("Session Manager is only available for EC2 instances", true)
+			return nil
+		}
+		return m.connect(m.detail, m.detail.Ssm, "", "")
 	default:
 		return m.forwardViewport(msg)
 	}
@@ -626,12 +675,13 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 	case "ctrl+c":
 		return tea.Quit
 	case "ctrl+u":
-		if m.mode == modeDownloadDir {
+		if m.mode == modeDownloadDir || m.mode == modeSshUser || m.mode == modeSshKey {
 			m.input.SetValue("")
 			return nil
 		}
 	case "esc":
 		wasFilter := m.mode == modeFilter
+		wasSsh := m.mode == modeSshUser || m.mode == modeSshKey
 		m.mode = modeNormal
 		m.input.Blur()
 		if wasFilter {
@@ -640,11 +690,16 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 			}
 			m.rebuildTable()
 		}
+		if wasSsh {
+			m.pendingConnect, m.pendingMethod = cloud.Resource{}, nil
+		}
 		return nil
 	case "enter":
 		text := strings.TrimSpace(m.input.Value())
 		wasFilter := m.mode == modeFilter
 		wasDownloadDir := m.mode == modeDownloadDir
+		wasSshUser := m.mode == modeSshUser
+		wasSshKey := m.mode == modeSshKey
 		m.mode = modeNormal
 		m.input.Blur()
 		if wasFilter {
@@ -656,6 +711,12 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 		}
 		if wasDownloadDir {
 			return m.saveDownloadDir(text)
+		}
+		if wasSshUser {
+			return m.continueSshPrompt(text)
+		}
+		if wasSshKey {
+			return m.finishSshPrompt(text)
 		}
 		return m.execCommand(text)
 	}
@@ -984,7 +1045,7 @@ func (m Model) bottomView() string {
 	} else if m.statusErr {
 		style = errStyle
 	}
-	hints := "enter detail · g download · c auth · o folder · r refresh · p cloud · ? help · q quit"
+	hints := "enter detail · g download · x ssh · X ssm · c auth · o folder · r refresh · p cloud · ? help · q quit"
 	if m.screen == screenAuth {
 		hints = "r recheck connections · esc return · ↑/↓ scroll"
 	}
