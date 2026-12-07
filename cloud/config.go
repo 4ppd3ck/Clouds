@@ -39,6 +39,62 @@ func SaveSshDefaults(user, key, configPath string) error {
 	})
 }
 
+// Bookmark is one saved view: a service to open plus the filter to apply.
+type Bookmark struct {
+	Name     string
+	Provider string
+	Service  string
+	Filter   string
+}
+
+// SaveBookmarks rewrites the bookmark list in the config file as repeated
+// `bookmark = name|provider|service|filter` lines, preserving every other
+// line and comment. Values must be single-line and contain no '|'.
+func SaveBookmarks(bs []Bookmark, configPath string) error {
+	lines := make([]string, 0, len(bs))
+	for _, bm := range bs {
+		parts := []string{bm.Name, bm.Provider, bm.Service, bm.Filter}
+		for _, p := range parts {
+			if strings.ContainsAny(p, "|\r\n") {
+				return fmt.Errorf("bookmark %q must not contain '|' or newlines", bm.Name)
+			}
+		}
+		if strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" {
+			return fmt.Errorf("bookmark needs a name, provider and service")
+		}
+		lines = append(lines, "bookmark = "+strings.Join(parts, "|"))
+	}
+	return rewriteConfigLines(configPath, func(canon string) bool { return canon == "bookmark" }, lines)
+}
+
+// rewriteConfigLines rewrites the config file without the lines whose key
+// matches drop, appending appended lines at the end. Comments and every
+// other line are preserved.
+func rewriteConfigLines(configPath string, drop func(canonKey string) bool, appended []string) error {
+	path, err := resolveConfigPath(configPath)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+	out := make([]string, 0, len(lines)+len(appended))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if k, _, ok := strings.Cut(trimmed, "="); ok && drop(canonKey(k)) {
+			continue
+		}
+		out = append(out, line)
+	}
+	out = append(out, appended...)
+	return rewriteConfig(path, strings.Join(out, "\n")+"\n")
+}
+
 // resolveConfigPath maps an optional explicit config path to its absolute
 // location, defaulting to ConfigPath().
 func resolveConfigPath(configPath string) (string, error) {
@@ -160,11 +216,13 @@ func LoadConfig() (Options, error) {
 //	profile = prod
 //	region = us-west-2
 //	project = my-gcp-project
+//	subscription = 00000000-0000-0000-0000-000000000000
 //	download-dir = /data/s3
 //	ssh-user = ubuntu
 //	ssh-key = ~/.ssh/prod-key
 //	all-regions = true
 //	demo = false
+//	bookmark = prod-ec2|aws|ec2|web-1   (repeated, one per saved view)
 //
 // Explicit command-line flags override the config file.
 func LoadConfigFrom(path string) (Options, error) {
@@ -194,6 +252,12 @@ func LoadConfigFrom(path string) (Options, error) {
 			o.Region = v
 		case "project":
 			o.Project = v
+		case "subscription":
+			o.Subscription = v
+		case "bookmark":
+			if bm, ok := parseBookmark(v); ok {
+				o.Bookmarks = append(o.Bookmarks, bm)
+			}
 		case "download-dir", "download_dir", "downloaddir":
 			o.DownloadDir = v
 		case "ssh-user", "ssh_user", "sshuser":
@@ -215,4 +279,25 @@ func parseConfigBool(v string) bool {
 		return true
 	}
 	return false
+}
+
+// parseBookmark decodes one `bookmark = name|provider|service|filter` value
+// into a Bookmark. The filter part is optional.
+func parseBookmark(v string) (Bookmark, bool) {
+	parts := strings.Split(v, "|")
+	if len(parts) < 3 {
+		return Bookmark{}, false
+	}
+	bm := Bookmark{
+		Name:     strings.TrimSpace(parts[0]),
+		Provider: strings.ToLower(strings.TrimSpace(parts[1])),
+		Service:  strings.ToLower(strings.TrimSpace(parts[2])),
+	}
+	if len(parts) > 3 {
+		bm.Filter = strings.TrimSpace(strings.Join(parts[3:], "|"))
+	}
+	if bm.Name == "" || bm.Provider == "" || bm.Service == "" {
+		return Bookmark{}, false
+	}
+	return bm, true
 }

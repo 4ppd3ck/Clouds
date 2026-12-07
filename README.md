@@ -22,6 +22,7 @@ No venv, no pip, no runtime dependencies — build once, run anywhere.
 - [The command bar](#the-command-bar)
 - [Services](#services)
 - [Downloading objects](#downloading-objects)
+- [Following logs](#following-logs)
 - [Connecting to instances](#connecting-to-instances)
 - [Configuration](#configuration)
 - [Authentication](#authentication)
@@ -95,13 +96,17 @@ clouds --version
 | `s` / `S` | sort — `s` cycles the sort column, `S` flips ascending/descending |
 | `enter` | open the detail view, or drill down (S3 bucket → objects, ECS cluster → services, log group → recent events) |
 | `esc` / `q` | back — `q` at the top level quits |
-| `p` | toggle provider (aws ⇄ gcp) |
-| `1` / `2` | jump straight to aws / gcp |
+| `p` | cycle provider (`aws` → `gcp` → `azure`) |
+| `1` / `2` / `3` | jump straight to `aws` / `gcp` / `azure` |
+| `b` / `B` | bookmark the current service and filter (`b`), or open bookmarks (`B` / `:bookmarks`) |
+| `e` | export the current resource list or open detail view as `.yaml` in the download folder |
+| `a` | run a confirmed resource action (EC2/Azure VM start/stop, Cloud Run/Web App restart) |
 | `c` | open Connect/Auth to see each provider's connection state and recovery steps |
 | `o` | change the persistent download folder |
 | `r` | refresh the current view |
 | `d` | open the selected resource in the web console |
 | `g` | download the selected S3/GCS object (folder markers: recursive) |
+| `f` | follow logs live — CloudWatch log groups (AWS), Cloud Logging logs (GCP); see [Following logs](#following-logs) |
 | `x` | connect — ssh to the selected EC2/GCE instance (asks for a login name and key; GCE uses `gcloud compute ssh`) |
 | `X` | connect — AWS Session Manager on the selected EC2 instance |
 | `y` | copy the selected resource name to the clipboard |
@@ -121,7 +126,8 @@ Type `:` then a service id. Beyond the services, the command bar accepts:
 |---------|--------|
 | `:q` / `:quit` / `:exit` | quit |
 | `:?` / `:help` | help screen |
-| `:aws` / `:gcp` | switch provider, returning to the last service you viewed there |
+| `:aws` / `:gcp` / `:azure` | switch provider, returning to the last service you viewed there |
+| `:bookmarks` | open saved views and bookmarks |
 
 Service commands are resolved against the provider you are currently in, then
 the other one — so `:ec2` works even while you are looking at GCP. Where an
@@ -131,17 +137,17 @@ CloudWatch Logs under AWS and Cloud Logging under GCP. The explicit ids
 
 ## Services
 
-| AWS (aws-sdk-go-v2) | GCP (google.golang.org/api) |
-|---------------------|------------------------------|
-| `:ec2` instances | `:gce` Compute Engine VMs (`:compute`) |
-| `:s3` buckets → objects (downloadable) | `:gcs` buckets → objects (downloadable) |
-| `:lambda` functions | `:gke` clusters |
-| `:rds` instances | `:run` Cloud Run services |
-| `:logs` log groups → recent events (`:log`) | `:fn` Cloud Functions (`:functions`) |
-| `:ecs` clusters → services | `:bq` BigQuery datasets |
-| `:eks` clusters | `:pubsub` Pub/Sub topics |
-| `:sqs` queues (with message counts) | `:sql` Cloud SQL instances |
-| `:dynamodb` tables (`:ddb`) | `:glogs` Cloud Logging, last 6h (`:log`) |
+| AWS (aws-sdk-go-v2) | GCP (google.golang.org/api) | Azure (azure-sdk-for-go) |
+|---------------------|------------------------------|--------------------------|
+| `:ec2` instances | `:gce` Compute Engine VMs (`:compute`) | `:vm` Virtual Machines (`:vms`) |
+| `:s3` buckets → objects (downloadable) | `:gcs` buckets → objects (downloadable) | `:storage` accounts → containers → blobs (`:sa`) |
+| `:lambda` functions | `:gke` clusters | `:aks` AKS clusters |
+| `:rds` instances | `:run` Cloud Run services | `:webapp` Web Apps (`:apps`) |
+| `:logs` log groups → recent events (`:log`) | `:fn` Cloud Functions (`:functions`) | |
+| `:ecs` clusters → services | `:bq` BigQuery datasets | |
+| `:eks` clusters | `:pubsub` Pub/Sub topics | |
+| `:sqs` queues (with message counts) | `:sql` Cloud SQL instances | |
+| `:dynamodb` tables (`:ddb`) | `:glogs` Cloud Logging logs → entries (`:log`) | |
 
 `clouds --list-services` prints this list from the live catalog, so it can never
 drift from what the binary actually supports.
@@ -168,6 +174,29 @@ Press `g` on an S3 or GCS object row:
   be exercised without a cloud account.
 
 ![Objects inside an S3 bucket; a folder marker downloads the whole prefix recursively](docs/screenshot-s3-objects.png)
+
+## Following logs
+
+Press `f` on a CloudWatch log group (`:logs`) or a Cloud Logging log
+(`:glogs`; the first row, `(all logs)`, follows the whole project):
+
+- **Recent lines load first, then new ones stream in** — like `tail -f`. The
+  topbar shows a `● following` badge and the line count.
+- The view keeps the **last 1000 lines**; older ones are dropped and counted.
+- Long messages and stack traces **wrap under themselves**, and a message that
+  arrived with control characters or escape sequences is cleaned up so it
+  cannot corrupt the screen. In a project-wide GCP follow, each line is tagged
+  with the log it came from.
+- **Scrolling up detaches from the tail** — new lines keep arriving and a
+  `↓ N new` counter appears in the topbar. `G` catches up and resumes; `g`
+  jumps to the oldest line held.
+- `esc` stops following and returns to the list. Lines that arrive while the
+  help screen (`?`) is open over the view are buffered, not lost.
+- Backing polls run every two seconds — AWS via `FilterLogEvents`, GCP via
+  `Entries.List` — so there are no extra dependencies, and a failed poll is
+  retried before the follow reports an error.
+- Works in `--demo` mode too: sample lines keep arriving every 1.5 seconds, so
+  the whole flow can be exercised without a cloud account.
 
 ## Connecting to instances
 
@@ -392,8 +421,13 @@ Two more details the scripts take care of on your behalf:
 | `cloud/config.go` | The optional `key = value` config file |
 | `providers/aws.go` | aws-sdk-go-v2 services: pagination, `--all-regions` fan-out, S3 downloads |
 | `providers/gcp.go` | `google.golang.org/api` services, including GCS downloads |
+| `providers/azure.go` | `azure-sdk-for-go` services, including Blob downloads and VM/Web App actions |
+| `providers/tail.go` | The shared polling engine behind live log following (`f`) |
 | `providers/demo.go` | Built-in sample data for `--demo` |
-| `ui/model.go` | Bubble Tea model: table, filter, command bar, drill-down stack, view cache |
+| `ui/model.go` | Bubble Tea model: table, filter, command bar, drill-down stack, view cache, log view |
+| `ui/action.go` | Type-to-confirm resource action prompt (`a`) |
+| `ui/bookmarks.go` | Saved views and bookmarks screen (`b`, `B`) |
+| `ui/export.go` | YAML export for resource lists and detail views (`e`) |
 | `ui/styles.go` | lipgloss theme, provider accents, version variables |
 | `ui/clipboard.go` | Platform clipboard and browser helpers |
 | `packaging/` | Icon generation (`.png`/`.icns`/`.ico`/`.syso`) and the macOS `.app` bundler, plus Scoop/Homebrew manifests |
@@ -406,6 +440,7 @@ Design principles, mirroring k9s:
 - **Drill-down is just another fetch** — `Resource.Sub` lazily loads children onto the nav stack.
 - **API calls never block the UI** — every fetch runs on a goroutine and stale results are dropped.
 - **Providers are pluggable** — adding a service means appending a `cloud.Service` to a catalog.
+- **Capabilities travel with the row** — `Download`, `Tail` and `Connect` are closures on `Resource`, so the UI never knows which cloud produced them.
 
 ## Roadmap
 

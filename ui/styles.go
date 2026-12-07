@@ -23,6 +23,7 @@ var (
 const (
 	accentAWS      = "#ff9900"
 	accentGCP      = "#4285f4"
+	accentAzure    = "#0078d4"
 	accentFallback = "#8be9fd"
 )
 
@@ -32,9 +33,17 @@ func accentFor(providerID string) lipgloss.Color {
 		return lipgloss.Color(accentAWS)
 	case "gcp":
 		return lipgloss.Color(accentGCP)
+	case "azure":
+		return lipgloss.Color(accentAzure)
 	default:
 		return lipgloss.Color(accentFallback)
 	}
+}
+
+// accentRule renders the horizontal separator below the topbar in the
+// provider's accent colour.
+func accentRule(accent lipgloss.Color, width int) string {
+	return lipgloss.NewStyle().Foreground(accent).Render(strings.Repeat("─", width))
 }
 
 var (
@@ -43,4 +52,9 @@ var (
 	okStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
 	filterStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
 	sortStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
+
+	// Log severity tags in the follow view (softer than errStyle so whole
+	// lines don't shout).
+	logErrorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	logWarnStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 )

@@ -50,6 +50,27 @@ func agoLabel(days int) string {
 	return fmt.Sprintf("%dd", days)
 }
 
+// demoInstanceAction offers the real start/stop verbs on the sample VMs.
+// Sample data is static, so a confirmed action reports the accepted verb
+// and that nothing changed.
+func demoInstanceAction(state, name string) *cloud.Action {
+	var verb string
+	switch state {
+	case "running":
+		verb = "stop"
+	case "stopped":
+		verb = "start"
+	default:
+		return nil
+	}
+	return &cloud.Action{
+		Verb: verb,
+		Run: func(ctx context.Context, opts cloud.Options) (string, error) {
+			return fmt.Sprintf("demo: %s accepted for %s — sample data does not change", verb, name), nil
+		},
+	}
+}
+
 func demoEC2(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
 	type row struct {
 		name, id, state, typ, pub, priv, az string
@@ -77,6 +98,7 @@ func demoEC2(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) 
 				{Key: "AZ", Value: r.az}, {Key: "LAUNCHED", Value: launched},
 			},
 			Console: "https://console.aws.amazon.com/ec2/home",
+			Action:  demoInstanceAction(r.state, r.name),
 			Ssh: &cloud.Connect{
 				Label:    "ssh",
 				NeedAuth: true,
@@ -275,6 +297,28 @@ func demoRDS(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) 
 	return out, nil
 }
 
+// demoAwsLog is the sample history of the demo log groups, oldest first.
+var demoAwsLog = []struct {
+	ago         time.Duration
+	msg, stream string
+}{
+	{180 * time.Second, "POST /v1/orders 201 118ms", "i-04f2a1"},
+	{82 * time.Second, "WARN slow query 1.8s table=orders", "i-04f2a2"},
+	{65 * time.Second, "GET /v1/users 200 42ms", "i-04f2a1"},
+	{60 * time.Second, "GET /healthz 200 3ms", "i-04f2a1"},
+}
+
+// demoAwsLive are the request lines a demo follow keeps producing. One is
+// long enough to wrap, as real request logs often do.
+var demoAwsLive = []string{
+	"GET /healthz 200 %dms",
+	"GET /v1/users 200 %dms",
+	"POST /v1/orders 201 %dms",
+	"WARN slow query %dms table=orders",
+	"GET /v1/reports/export 200 %dms format=pdf rows=1234 columns=17 filters=status=paid,period=2026-09 trace=4f1a9b8c7d6e5f3a2b1c0d9e8f7a6b5c",
+	"GET /v1/orders 200 %dms",
+}
+
 func demoLogGroups(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
 	groups := []struct {
 		name, stored string
@@ -294,27 +338,78 @@ func demoLogGroups(ctx context.Context, opts cloud.Options) ([]cloud.Resource, e
 			},
 			Console: "https://console.aws.amazon.com/cloudwatch/home",
 			Sub: func(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
-				events := []struct {
-					time, msg, stream string
-				}{
-					{"2026-09-16 09:14:03", "GET /healthz 200 3ms", "i-04f2a1"},
-					{"2026-09-16 09:13:58", "GET /v1/users 200 42ms", "i-04f2a1"},
-					{"2026-09-16 09:12:41", "WARN slow query 1.8s table=orders", "i-04f2a2"},
-					{"2026-09-16 09:11:09", "POST /v1/orders 201 118ms", "i-04f2a1"},
-				}
-				var rows []cloud.Resource
-				for i, e := range events {
-					rows = append(rows, cloud.Resource{
-						Kind: "logs/event", Name: cloud.Trunc(e.msg, 120), ID: fmt.Sprintf("ev-%d", i), Region: "us-east-1",
-						Fields: []cloud.Field{{Key: "TIME", Value: e.time}, {Key: "STREAM", Value: e.stream}},
-						Detail: fmt.Sprintf("stream:   %s\ntime:     %s\n\n%s", e.stream, e.time, e.msg),
-					})
-				}
-				return rows, nil
+				return demoAwsEvents(), nil
 			},
+			Tail: demoTailGroup(name),
 		})
 	}
 	return out, nil
+}
+
+// demoAwsEvents is the sample history as table rows, newest first, stamped
+// as if it had just been written.
+func demoAwsEvents() []cloud.Resource {
+	var rows []cloud.Resource
+	now := time.Now()
+	for i := len(demoAwsLog) - 1; i >= 0; i-- {
+		e := demoAwsLog[i]
+		rows = append(rows, demoAwsRow(i, now.Add(-e.ago), e.msg, e.stream))
+	}
+	return rows
+}
+
+// demoAwsRow maps one sample event to a table row.
+func demoAwsRow(i int, at time.Time, msg, stream string) cloud.Resource {
+	ts := cloud.FmtTS(at)
+	return cloud.Resource{
+		Kind: "logs/event", Name: cloud.Trunc(msg, 120), ID: fmt.Sprintf("ev-%d", i), Region: "us-east-1",
+		Fields: []cloud.Field{{Key: "TIME", Value: ts}, {Key: "STREAM", Value: cloud.Short(stream)}},
+		Detail: fmt.Sprintf("stream:   %s\ntime:     %s\n\n%s", stream, ts, msg),
+	}
+}
+
+// demoTailGroup streams the sample history, then a synthetic line every
+// 1.5s until cancelled — enough to exercise the whole follow flow.
+func demoTailGroup(group string) *cloud.Tail {
+	return &cloud.Tail{
+		Label: group,
+		Start: func(ctx context.Context, opts cloud.Options, emit func([]cloud.LogLine)) error {
+			now := time.Now()
+			var seed []cloud.LogLine
+			for _, e := range demoAwsLog {
+				seed = append(seed, cloud.LogLine{Time: now.Add(-e.ago), Origin: cloud.Short(e.stream), Message: e.msg})
+			}
+			return demoStream(ctx, seed, emit, func(n int, at time.Time) cloud.LogLine {
+				stream := "i-04f2a1"
+				if n%3 == 0 {
+					stream = "i-04f2a2"
+				}
+				return cloud.LogLine{
+					Time:    at,
+					Origin:  stream,
+					Message: fmt.Sprintf(demoAwsLive[n%len(demoAwsLive)], 20+(n*37)%380),
+				}
+			})
+		},
+	}
+}
+
+// demoStream emits the sample history, then a line from next every 1.5s
+// until ctx is cancelled.
+func demoStream(ctx context.Context, seed []cloud.LogLine, emit func([]cloud.LogLine), next func(n int, at time.Time) cloud.LogLine) error {
+	if len(seed) > 0 {
+		emit(seed)
+	}
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+	for n := 0; ; n++ {
+		select {
+		case <-ctx.Done():
+			return nil
+		case at := <-ticker.C:
+			emit([]cloud.LogLine{next(n, at)})
+		}
+	}
 }
 
 // ------------------------------------------------------------------- GCP ---
@@ -341,7 +436,7 @@ func (d *DemoGCP) Catalog() cloud.Provider {
 			{ID: "gcs", Name: "GCS Buckets", Fetch: demoGCS},
 			{ID: "gke", Name: "GKE Clusters", Fetch: demoGKE},
 			{ID: "run", Name: "Cloud Run Services", Fetch: demoRun},
-			{ID: "glogs", Name: "Cloud Logging (last 6h)", Fetch: demoGLogs},
+			{ID: "glogs", Name: "Cloud Logging", Fetch: demoGLogs},
 		},
 	}
 }
@@ -445,29 +540,242 @@ func demoRun(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) 
 				{Key: "REGION", Value: r.region}, {Key: "READY", Value: r.ready}, {Key: "URL", Value: cloud.Trunc(r.url, 48)},
 			},
 			Console: "https://console.cloud.google.com/run",
+			Action: &cloud.Action{
+				Verb: "restart",
+				Run: func(ctx context.Context, opts cloud.Options) (string, error) {
+					return fmt.Sprintf("demo: restart accepted for %s — sample data does not change", r.name), nil
+				},
+			},
 		})
 	}
 	return out, nil
 }
 
+// demoGcpLog is the sample history of the demo logs, oldest first.
+var demoGcpLog = []struct {
+	ago                time.Duration
+	severity, log, msg string
+}{
+	{301 * time.Second, "INFO", "prod-east", "autoscaling: nodes 12 -> 14"},
+	{153 * time.Second, "ERROR", "checkout-api", "payment provider timeout after 30s txn=8842"},
+	{72 * time.Second, "WARNING", "image-proxy", "upstream slow response 1.4s retrying"},
+	{60 * time.Second, "INFO", "checkout-api", "request completed status=200 latency=42ms"},
+}
+
+// demoGcpLogs are the demo project's logs, as the log list shows them.
+var demoGcpLogs = []string{"checkout-api", "image-proxy", "prod-east"}
+
+// demoGLogs mirrors the real Cloud Logging shape: a log list whose first row
+// covers all logs; Enter drills into recent entries, f follows live.
 func demoGLogs(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
-	rows := []struct {
-		time, severity, log, msg string
-	}{
-		{"2026-09-16 09:14:03", "INFO", "checkout-api", "request completed status=200 latency=42ms"},
-		{"2026-09-16 09:13:51", "WARNING", "image-proxy", "upstream slow response 1.4s retrying"},
-		{"2026-09-16 09:12:30", "ERROR", "checkout-api", "payment provider timeout after 30s txn=8842"},
-		{"2026-09-16 09:10:02", "INFO", "prod-east", "autoscaling: nodes 12 -> 14"},
+	out := []cloud.Resource{demoGLogRow("(all logs)", "")}
+	for _, name := range demoGcpLogs {
+		out = append(out, demoGLogRow(name, name))
 	}
-	var out []cloud.Resource
-	for i, r := range rows {
+	return out, nil
+}
+
+// demoGLogRow builds one row of the demo log list; logName "" is (all logs).
+func demoGLogRow(display, logName string) cloud.Resource {
+	id, detail := "projects/demo", "project:  demo\nscope:    every log in the project"
+	if logName != "" {
+		id = "projects/demo/logs/" + logName
+		detail = "log:      " + id
+	}
+	return cloud.Resource{
+		Kind: "glog/log", Name: display, ID: id, Detail: detail,
+		Sub: func(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+			return demoGcpEntries(logName), nil
+		},
+		Tail: demoTailLog(display, logName),
+	}
+}
+
+// demoGcpEntries is the sample history as table rows, newest first.
+func demoGcpEntries(logName string) []cloud.Resource {
+	var rows []cloud.Resource
+	now := time.Now()
+	for i := len(demoGcpLog) - 1; i >= 0; i-- { // newest first
+		e := demoGcpLog[i]
+		if logName != "" && e.log != logName {
+			continue
+		}
+		ts := cloud.FmtTS(now.Add(-e.ago))
+		rows = append(rows, cloud.Resource{
+			Kind: "log/entry", Name: cloud.Trunc(e.msg, 120), ID: fmt.Sprintf("ins-%d", i),
+			Fields: []cloud.Field{{Key: "TIME", Value: ts}, {Key: "SEVERITY", Value: e.severity}, {Key: "LOG", Value: e.log}},
+			Detail: fmt.Sprintf("log:      %s\ntime:     %s\nseverity: %s\n\n%s", e.log, ts, e.severity, e.msg),
+		})
+	}
+	return rows
+}
+
+// demoTailLog streams the sample history of one log (or of all logs), then
+// a synthetic entry every 1.5s until cancelled.
+func demoTailLog(label, logName string) *cloud.Tail {
+	if logName == "" {
+		label = "all logs" // parity with the real provider's all-logs follow
+	}
+	return &cloud.Tail{
+		Label: label,
+		Start: func(ctx context.Context, opts cloud.Options, emit func([]cloud.LogLine)) error {
+			now := time.Now()
+			var seed []cloud.LogLine
+			for _, e := range demoGcpLog {
+				if logName == "" || e.log == logName {
+					seed = append(seed, cloud.LogLine{Time: now.Add(-e.ago), Severity: e.severity, Origin: e.log, Message: e.msg})
+				}
+			}
+			return demoStream(ctx, seed, emit, func(n int, at time.Time) cloud.LogLine {
+				line := cloud.LogLine{Time: at, Severity: "INFO", Message: fmt.Sprintf("request completed status=200 latency=%dms", 20+(n*53)%300)}
+				if logName == "" { // project-wide: say which log each line came from
+					line.Origin = demoGcpLogs[n%len(demoGcpLogs)]
+				}
+				switch n % 5 {
+				case 1:
+					line.Severity, line.Message = "WARNING", fmt.Sprintf("upstream slow response 1.%ds retrying", 1+n%4)
+				case 3:
+					line.Severity, line.Message = "ERROR", fmt.Sprintf("payment provider timeout after 30s txn=%d", 8000+n)
+				}
+				return line
+			})
+		},
+	}
+}
+
+// ----------------------------------------------------------------- Azure ---
+
+// DemoAzure is the sample-data Azure backend used with --demo.
+type DemoAzure struct{}
+
+func newDemoAzure() *DemoAzure { return &DemoAzure{} }
+
+// ID implements Impl.
+func (d *DemoAzure) ID() string { return "azure" }
+
+// CheckConnection implements Impl.
+func (d *DemoAzure) CheckConnection(ctx context.Context) ConnectionInfo {
+	return ConnectionInfo{Provider: "azure", State: "demo", Summary: "demo data; no credentials needed", Detail: "The demo catalog uses sample data and makes no Azure calls."}
+}
+
+// Catalog implements Impl.
+func (d *DemoAzure) Catalog() cloud.Provider {
+	return cloud.Provider{
+		ID:   "azure",
+		Name: "Microsoft Azure (demo)",
+		Services: []cloud.Service{
+			{ID: "vm", Name: "Virtual Machines", Alias: "vms", Fetch: demoAzureVMs},
+			{ID: "storage", Name: "Storage Accounts", Alias: "sa", Fetch: demoAzureStorage},
+			{ID: "aks", Name: "AKS Clusters", Fetch: demoAzureAKS},
+			{ID: "webapp", Name: "Web Apps", Alias: "apps", Fetch: demoAzureWebApps},
+		},
+	}
+}
+
+func demoAzureVMs(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+	rows := []struct {
+		name, rg, loc, state, size, ip, osName string
+	}{
+		{"api-edge-1", "prod-compute-rg", "eastus", "running", "Standard_D4s_v5", "10.30.0.4", "Linux"},
+		{"api-edge-2", "prod-compute-rg", "eastus", "running", "Standard_D4s_v5", "10.30.0.5", "Linux"},
+		{"nightly-etl", "batch-rg", "westus2", "deallocated", "Standard_E4s_v5", "10.31.1.8", "Linux"},
+		{"win-admin-jump", "ops-rg", "eastus2", "stopped", "Standard_B2ms", "10.32.0.10", "Windows"},
+	}
+	out := make([]cloud.Resource, 0, len(rows))
+	for _, r := range rows {
+		id := fmt.Sprintf("/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/%s/providers/Microsoft.Compute/virtualMachines/%s", r.rg, r.name)
+		actState := r.state
+		if actState == "deallocated" {
+			actState = "stopped"
+		}
 		out = append(out, cloud.Resource{
-			Kind: "log/entry", Name: cloud.Trunc(r.msg, 120), ID: fmt.Sprintf("ins-%d", i),
+			Kind: "azure/vm", Name: r.name, ID: r.rg, Region: r.loc,
 			Fields: []cloud.Field{
-				{Key: "TIME", Value: r.time}, {Key: "SEVERITY", Value: r.severity}, {Key: "LOG", Value: r.log},
+				{Key: "STATE", Value: r.state},
+				{Key: "SIZE", Value: r.size},
+				{Key: "PRIVATE IP", Value: r.ip},
+				{Key: "OS", Value: r.osName},
 			},
-			Detail: fmt.Sprintf("log:      %s\ntime:     %s\nseverity: %s\n\n%s", r.log, r.time, r.severity, r.msg),
+			Detail:  fmt.Sprintf("resource id: %s\nlocation:  %s\nsize:      %s", id, r.loc, r.size),
+			Console: "https://portal.azure.com",
+			Action:  demoInstanceAction(actState, r.name),
 		})
 	}
 	return out, nil
+}
+
+func demoAzureStorage(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+	id := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/prod-data-rg/providers/Microsoft.Storage/storageAccounts/demoblobstore"
+	return []cloud.Resource{{
+		Kind: "azure/storage-account", Name: "demoblobstore", ID: "prod-data-rg", Region: "eastus",
+		Fields: []cloud.Field{
+			{Key: "STATUS", Value: "Succeeded"},
+			{Key: "KIND", Value: "StorageV2"},
+			{Key: "SKU", Value: "Standard_LRS"},
+		},
+		Detail:  fmt.Sprintf("resource id: %s\nkind:       StorageV2\nsku:        Standard_LRS", id),
+		Console: "https://portal.azure.com",
+		Sub: func(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+			return []cloud.Resource{{
+				Kind: "azure/container", Name: "releases", ID: "releases",
+				Fields: []cloud.Field{
+					{Key: "ACCESS", Value: "None"},
+					{Key: "LEASE", Value: "unlocked"},
+				},
+				Detail:  "account:   demoblobstore\ncontainer: releases",
+				Console: "https://portal.azure.com",
+				Sub: func(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+					return []cloud.Resource{{
+						Kind: "azure/blob", Name: "manifest.json", ID: "1.2 KB",
+						Fields: []cloud.Field{
+							{Key: "SIZE", Value: "1.2 KB"},
+							{Key: "TIER", Value: "Hot"},
+							{Key: "MODIFIED", Value: "2026-12-01 09:30"},
+						},
+						Detail: "account:   demoblobstore\ncontainer: releases\nblob:      manifest.json\nsize:      1.2 KB (1240 B)\ntier:      Hot",
+						Download: &cloud.Download{
+							Label: "azure blob",
+							Run: func(ctx context.Context, opts cloud.Options, progress func(string)) (string, error) {
+								return demoDownload(opts, "demoblobstore", "releases/manifest.json", progress)
+							},
+						},
+					}}, nil
+				},
+			}}, nil
+		},
+	}}, nil
+}
+
+func demoAzureAKS(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+	id := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/prod-aks-rg/providers/Microsoft.ContainerService/managedClusters/prod-aks"
+	return []cloud.Resource{{
+		Kind: "azure/aks-cluster", Name: "prod-aks", ID: "prod-aks-rg", Region: "eastus",
+		Fields: []cloud.Field{
+			{Key: "STATUS", Value: "Succeeded"},
+			{Key: "VERSION", Value: "1.30.4"},
+			{Key: "NODES", Value: "6"},
+		},
+		Detail:  fmt.Sprintf("resource id: %s", id),
+		Console: "https://portal.azure.com",
+	}}, nil
+}
+
+func demoAzureWebApps(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+	id := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/prod-web-rg/providers/Microsoft.Web/sites/portal-api"
+	return []cloud.Resource{{
+		Kind: "azure/web-app", Name: "portal-api", ID: "prod-web-rg", Region: "eastus",
+		Fields: []cloud.Field{
+			{Key: "STATE", Value: "Running"},
+			{Key: "KIND", Value: "app,linux"},
+			{Key: "HOSTNAME", Value: "portal-api.azurewebsites.net"},
+		},
+		Detail:  fmt.Sprintf("resource id: %s\nkind:        app,linux", id),
+		Console: "https://portal.azure.com",
+		Action: &cloud.Action{
+			Verb: "restart",
+			Run: func(ctx context.Context, opts cloud.Options) (string, error) {
+				return "demo: restart accepted for portal-api", nil
+			},
+		},
+	}}, nil
 }

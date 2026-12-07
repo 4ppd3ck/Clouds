@@ -5,22 +5,6 @@ area, not by delivery date; scope and priority may change as Clouds evolves.
 
 ## Planned
 
-### Logs and operations
-
-- Add live log following for CloudWatch Logs and Google Cloud Logging.
-- Add carefully scoped resource actions, starting with EC2 start/stop and Cloud
-  Run restart. Show the target and require confirmation before mutations.
-
-### Navigation and export
-
-- Add saved views and bookmarks for frequently used services and filters.
-- Add YAML export for resource lists and details.
-
-### Provider support
-
-- Add an Azure provider with the same connection summary, resource browsing,
-  detail, and error handling patterns used for AWS and GCP.
-
 ### Release and installation follow-up
 
 - Publish the local installers in the next release ZIPs and verify that they
@@ -30,6 +14,25 @@ area, not by delivery date; scope and priority may change as Clouds evolves.
 
 ## Recently completed
 
+- Add an Azure provider (`azure`) using `azidentity`'s default credential chain
+  and `azure-sdk-for-go`, with `:vm`, `:storage` (containers and blobs,
+  including downloads), `:aks`, and `:webapp`, `--subscription` /
+  `AZURE_SUBSCRIPTION_ID` support, Connect/Auth guidance, and `--demo` data.
+- Add scoped resource actions (`a`) with type-to-confirm prompts for EC2
+  start/stop, Cloud Run restart, Azure VM start/stop, and Azure Web App
+  restart.
+- Add saved views and bookmarks (`b` to save, `B` or `:bookmarks` to open)
+  persisted as `bookmark = name|provider|service|filter` lines in the config
+  file.
+- Add YAML export (`e`) for the current resource list or open detail view,
+  written to the download folder.
+- Follow logs live from the resource view: `f` on a CloudWatch log group or a
+  Cloud Logging log loads the recent lines and then streams new ones as they
+  arrive — detach on scroll-up with a `↓ N new` counter, `G` to catch up, long
+  messages wrapped under themselves. Both clouds poll on the same shared two-
+  second loop, so no new dependencies. `:glogs` now lists the project's logs
+  (an "(all logs)" row keeps the project-wide entry view), and the demo catalog
+  streams sample lines so the whole flow works without credentials.
 - Connect to compute instances from the resource view: ssh to EC2 with a local
   client and user-selected login name/key (key contents are never read or
   stored), AWS Session Manager where the instance and identity are configured

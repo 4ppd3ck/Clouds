@@ -31,6 +31,8 @@ func helpContent(catalogs []cloud.Provider) string {
   r            refresh the current view
   d            open the selected resource in the web console
   g            download the selected S3/GCS object to disk (folders: recursive)
+  f            follow logs live — recent lines load, then new ones stream in
+               (CloudWatch log groups on AWS, Cloud Logging logs on GCP)
   x            connect — ssh to the selected EC2/GCE instance (asks for login
                name and key path; gcloud compute ssh on GCE)
   X            connect — AWS Session Manager on the selected EC2 instance
@@ -39,6 +41,13 @@ func helpContent(catalogs []cloud.Provider) string {
   Service-specific fields follow; enter opens the full resource details.
   ?            this help
   :q           quit
+
+ LOG VIEW (after f)
+  esc / q      stop following and go back
+  G            jump to the newest line and resume the live tail
+  g            jump to the oldest line shown
+  ↑/↓, pgup/pgdn, u/d  scroll — scrolling up detaches from the tail
+               (a "N new" counter appears; G catches up)
 
 `, VersionLabel())
 	for _, p := range catalogs {

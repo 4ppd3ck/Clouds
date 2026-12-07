@@ -34,6 +34,8 @@ const (
 	screenDetail
 	screenHelp
 	screenAuth
+	screenLog
+	screenBookmarks
 )
 
 type mode int
@@ -45,6 +47,8 @@ const (
 	modeDownloadDir
 	modeSshUser
 	modeSshKey
+	modeAction   // type-the-verb confirmation before a mutation runs
+	modeBookmark // naming a bookmark for the current service and filter
 )
 
 type viewState struct {
@@ -98,12 +102,41 @@ type execMsg struct {
 	label string // method name for the completion status, e.g. "ssh", "ssm"
 }
 
+type logResult struct{ err error }
+
+// logLinesMsg carries one batch of followed log lines plus the re-arm Cmd,
+// mirroring dlProgressMsg.
+type logLinesMsg struct {
+	gen   int // which follow stream produced the batch
+	lines []cloud.LogLine
+	next  tea.Cmd
+}
+
+type logDoneMsg struct {
+	gen int
+	err error
+}
+
 type spinnerTickMsg struct{}
 
 // cachedView is one fetched result kept for cacheTTL, keyed by viewID.
 type cachedView struct {
 	res []cloud.Resource
 	at  time.Time
+}
+
+// followState is the live log view (screenLog): recent history followed by
+// streamed batches of new lines. Only one stream runs at a time.
+type followState struct {
+	gen       int             // increments per started stream; stale messages are dropped
+	title     string          // topbar breadcrumb, e.g. "CloudWatch Log Groups › /aws/lambda/api"
+	label     string          // what is being followed, for status text
+	lines     []cloud.LogLine // the newest cloud.MaxRows lines, oldest first
+	dropped   int             // lines trimmed off the front of lines
+	pinned    bool            // auto-scroll to the bottom as lines arrive
+	newCount  int             // lines that arrived while scrolled up
+	streaming bool            // the stream is still producing lines
+	cancel    context.CancelFunc
 }
 
 // Model -------------------------------------------------------------------
@@ -122,14 +155,21 @@ type Model struct {
 
 	width, height int
 
-	screen screen
-	mode   mode
-	detail cloud.Resource
+	screen   screen
+	mode     mode
+	detail   cloud.Resource
+	follow   followState
+	helpFrom screen // where ? was pressed, so esc returns there
+	helpY    int    // log scroll position saved while help is open
 
 	pendingConnect cloud.Resource // row waiting at the ssh login prompt
 	pendingMethod  *cloud.Connect // method it will connect with
 	sshUser        string         // prompted login name (prefill + saved default)
 	sshKey         string         // prompted key path
+
+	pendingAction cloud.Resource // row waiting at the action confirm prompt
+	pendingAct    *cloud.Action  // the confirmed mutation it will run
+	bookmarks     []cloud.Bookmark
 
 	status    string
 	statusErr bool
@@ -150,11 +190,12 @@ func NewModel(opts cloud.Options, impls []providers.Impl) Model {
 	m := Model{
 		opts:           opts,
 		impls:          impls,
-		lastService:    map[string]string{"aws": "ec2", "gcp": "gce"},
+		lastService:    map[string]string{"aws": "ec2", "gcp": "gce", "azure": "vm"},
 		cache:          make(map[string]cachedView),
 		providerErrors: make(map[string]providerFailure),
 		status:         "starting…",
 	}
+	m.bookmarks = opts.Bookmarks
 	m.sshUser, m.sshKey = opts.SshUser, opts.SshKey
 	for _, impl := range impls {
 		m.catalogs = append(m.catalogs, impl.Catalog())
@@ -308,6 +349,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.rebuildTable()
+		if m.screen == screenLog {
+			m.renderFollow()
+		}
+		if m.screen == screenBookmarks {
+			m.rebuildBookmarkTable()
+		}
 		return m, nil
 
 	case loadedMsg:
@@ -376,6 +423,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return statusMsg{msg: fmt.Sprintf("%s session ended", msg.label)}
 		})
 
+	case logLinesMsg:
+		// Keep re-arming even when the view moved on, so the producer's
+		// channel always drains; a stale stream's lines are dropped. Lines
+		// for the live stream are buffered whatever is on screen (help may
+		// be open over the view), so none go missing.
+		if msg.gen == m.follow.gen {
+			m.appendLogLines(msg.lines)
+		}
+		return m, msg.next
+
+	case logDoneMsg:
+		if msg.gen == m.follow.gen {
+			m.follow.streaming = false
+			if msg.err != nil && m.screen == screenLog {
+				m.setStat(fmt.Sprintf("follow failed: %v — esc to close", msg.err), true)
+			}
+		}
+		return m, nil
+
 	case spinnerTickMsg:
 		if m.loading {
 			m.spinIdx++
@@ -387,7 +453,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode != modeNormal {
 			return m, nil
 		}
-		if m.screen == screenList {
+		if m.screen == screenList || m.screen == screenBookmarks {
 			return m, m.forwardTable(msg)
 		}
 		return m, m.forwardViewport(msg)
@@ -403,6 +469,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.updateHelp(msg)
 		case screenAuth:
 			return m, m.updateAuth(msg)
+		case screenLog:
+			return m, m.updateLog(msg)
+		case screenBookmarks:
+			return m, m.updateBookmarks(msg)
 		}
 		return m, m.updateList(msg)
 	}
@@ -449,6 +519,7 @@ func (m *Model) updateList(msg tea.KeyMsg) tea.Cmd {
 		m.input.SetValue("")
 		return m.input.Focus()
 	case "?":
+		m.helpFrom = screenList
 		m.screen = screenHelp
 		m.setViewportContent(helpContent(m.catalogs))
 		return nil
@@ -491,6 +562,24 @@ func (m *Model) updateList(msg tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		return m.startDownload(r)
+	case "a":
+		r, ok := m.selected()
+		if !ok {
+			return nil
+		}
+		return m.beginAction(r)
+	case "e":
+		return m.exportView()
+	case "b":
+		return m.beginBookmark()
+	case "B":
+		return m.openBookmarks()
+	case "f":
+		r, ok := m.selected()
+		if !ok {
+			return nil
+		}
+		return m.startFollow(r)
 	case "x":
 		r, ok := m.selected()
 		if !ok {
@@ -584,6 +673,10 @@ func (m *Model) updateDetail(msg tea.KeyMsg) tea.Cmd {
 		return copyCmd(m.detail.Name)
 	case "g":
 		return m.startDownload(m.detail)
+	case "a":
+		return m.beginAction(m.detail)
+	case "e":
+		return m.exportDetail()
 	case "x":
 		return m.beginConnect(m.detail, m.detail.Ssh)
 	case "X":
@@ -602,7 +695,13 @@ func (m *Model) updateHelp(msg tea.KeyMsg) tea.Cmd {
 	case "ctrl+c":
 		return tea.Quit
 	case "esc", "q":
-		m.screen = screenList
+		m.screen = m.helpFrom
+		if m.screen == screenLog { // help was opened over the live log view
+			m.renderFollow()
+			if !m.follow.pinned {
+				m.viewport.SetYOffset(m.helpY)
+			}
+		}
 		return nil
 	default:
 		return m.forwardViewport(msg)
@@ -675,13 +774,15 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 	case "ctrl+c":
 		return tea.Quit
 	case "ctrl+u":
-		if m.mode == modeDownloadDir || m.mode == modeSshUser || m.mode == modeSshKey {
+		switch m.mode {
+		case modeDownloadDir, modeSshUser, modeSshKey, modeAction, modeBookmark:
 			m.input.SetValue("")
 			return nil
 		}
 	case "esc":
 		wasFilter := m.mode == modeFilter
 		wasSsh := m.mode == modeSshUser || m.mode == modeSshKey
+		wasAction := m.mode == modeAction
 		m.mode = modeNormal
 		m.input.Blur()
 		if wasFilter {
@@ -693,6 +794,9 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 		if wasSsh {
 			m.pendingConnect, m.pendingMethod = cloud.Resource{}, nil
 		}
+		if wasAction {
+			m.cancelAction()
+		}
 		return nil
 	case "enter":
 		text := strings.TrimSpace(m.input.Value())
@@ -700,6 +804,8 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 		wasDownloadDir := m.mode == modeDownloadDir
 		wasSshUser := m.mode == modeSshUser
 		wasSshKey := m.mode == modeSshKey
+		wasAction := m.mode == modeAction
+		wasBookmark := m.mode == modeBookmark
 		m.mode = modeNormal
 		m.input.Blur()
 		if wasFilter {
@@ -717,6 +823,12 @@ func (m *Model) updateInput(msg tea.KeyMsg) tea.Cmd {
 		}
 		if wasSshKey {
 			return m.finishSshPrompt(text)
+		}
+		if wasAction {
+			return m.confirmAction(text)
+		}
+		if wasBookmark {
+			return m.saveBookmark(text)
 		}
 		return m.execCommand(text)
 	}
@@ -740,6 +852,7 @@ func (m *Model) execCommand(text string) tea.Cmd {
 	case "q", "quit", "exit":
 		return tea.Quit
 	case "?", "help":
+		m.helpFrom = screenList
 		m.screen = screenHelp
 		m.setViewportContent(helpContent(m.catalogs))
 		return nil
@@ -753,6 +866,8 @@ func (m *Model) execCommand(text string) tea.Cmd {
 		m.input.Placeholder = "~/Downloads/clouds"
 		m.input.SetValue(m.downloadDirValue())
 		return m.input.Focus()
+	case "bookmarks", "bm":
+		return m.openBookmarks()
 	}
 	for _, cat := range m.catalogs {
 		if cmd == cat.ID {
@@ -844,6 +959,154 @@ func (m *Model) startDownload(r cloud.Resource) tea.Cmd {
 		}
 	}
 	return listen
+}
+
+// startFollow opens the live log view for r (the `f` key on a log group/log).
+// It mirrors startDownload: the provider's Tail.Start runs in a goroutine,
+// batches arrive on a channel, and a self-re-arming listen Cmd forwards them
+// to the model.
+func (m *Model) startFollow(r cloud.Resource) tea.Cmd {
+	if r.Tail == nil {
+		m.setStat("nothing to follow here — f follows CloudWatch log groups and Cloud Logging logs", true)
+		return nil
+	}
+	m.stopFollow() // never two streams at once
+	label := cloud.Trunc(r.Tail.Label, 44)
+	title := label
+	if top := m.top(); top != nil {
+		title = top.title + " › " + label
+	}
+	m.follow.gen++
+	ctx, cancel := context.WithCancel(context.Background())
+	m.follow = followState{
+		gen:       m.follow.gen,
+		title:     title,
+		label:     r.Tail.Label,
+		pinned:    true,
+		streaming: true,
+		cancel:    cancel,
+	}
+	m.screen = screenLog
+	m.setStat("following "+label+" …", false)
+	m.renderFollow()
+
+	tail := r.Tail
+	opts := m.opts
+	gen := m.follow.gen
+	prog := make(chan []cloud.LogLine, 64)
+	res := make(chan logResult, 1)
+	go func() {
+		defer close(prog)
+		// The emit wrapper unblocks on cancellation so the producer cannot
+		// leak waiting on a send nobody reads.
+		err := tail.Start(ctx, opts, func(batch []cloud.LogLine) {
+			select {
+			case prog <- batch:
+			case <-ctx.Done():
+			}
+		})
+		res <- logResult{err: err}
+	}()
+	var listen tea.Cmd
+	listen = func() tea.Msg {
+		select {
+		case batch, ok := <-prog:
+			if !ok {
+				r := <-res
+				return logDoneMsg{gen: gen, err: r.err}
+			}
+			return logLinesMsg{gen: gen, lines: batch, next: listen}
+		case r := <-res:
+			return logDoneMsg{gen: gen, err: r.err}
+		}
+	}
+	return listen
+}
+
+// stopFollow cancels the running stream, if any.
+func (m *Model) stopFollow() {
+	if m.follow.cancel != nil {
+		m.follow.cancel()
+	}
+	m.follow.cancel = nil
+	m.follow.streaming = false
+}
+
+// appendLogLines adds a batch to the buffer, keeping the newest
+// cloud.MaxRows lines, and repaints while the view is on screen.
+func (m *Model) appendLogLines(batch []cloud.LogLine) {
+	f := &m.follow
+	shift := 0 // rows that fell off the top: a scrolled-back reader keeps their place
+	if over := len(f.lines) + len(batch) - cloud.MaxRows; over > 0 {
+		lost := min(over, len(f.lines))
+		shift = m.logRowCount(f.lines[:lost])
+		f.lines = append(f.lines[:0], f.lines[lost:]...)
+		f.dropped += over
+	}
+	f.lines = append(f.lines, batch...)
+	if len(f.lines) > cloud.MaxRows { // one batch longer than the whole buffer
+		f.lines = append(f.lines[:0], f.lines[len(f.lines)-cloud.MaxRows:]...)
+	}
+	if !f.pinned {
+		f.newCount += len(batch)
+	}
+	if m.screen != screenLog {
+		return
+	}
+	m.renderFollow()
+	if !f.pinned {
+		m.viewport.SetYOffset(m.viewport.YOffset - shift)
+	}
+}
+
+// syncPin re-attaches the tail once the user scrolled back to the bottom.
+func (m *Model) syncPin() {
+	m.follow.pinned = m.viewport.AtBottom()
+	if m.follow.pinned {
+		m.follow.newCount = 0
+	}
+}
+
+// renderFollow repaints the log text at the current size, staying pinned to
+// the bottom while the tail is being followed.
+func (m *Model) renderFollow() {
+	m.viewport.Width = m.width
+	m.viewport.Height = clamp(m.height-4, 3, 200)
+	m.viewport.SetContent(m.logText())
+	if m.follow.pinned {
+		m.viewport.GotoBottom()
+	}
+}
+
+// updateLog handles keys on the live log view.
+func (m *Model) updateLog(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "ctrl+c":
+		return tea.Quit
+	case "esc", "q":
+		m.stopFollow()
+		m.screen = screenList
+		m.setStat("stopped following "+cloud.Trunc(m.follow.label, 44), false)
+		return nil
+	case "G", "end":
+		m.follow.pinned, m.follow.newCount = true, 0
+		m.renderFollow()
+		return nil
+	case "g", "home":
+		m.follow.pinned = false
+		m.viewport.GotoTop()
+		m.syncPin() // a buffer that fits on one screen is still at the bottom
+		return nil
+	case "?":
+		m.helpFrom, m.helpY = screenLog, m.viewport.YOffset
+		m.screen = screenHelp
+		m.setViewportContent(helpContent(m.catalogs))
+		return nil
+	default:
+		cmd := m.forwardViewport(msg)
+		m.syncPin()
+		return cmd
+	}
 }
 
 func consoleCmd(r cloud.Resource) tea.Cmd {
@@ -974,6 +1237,10 @@ func (m Model) View() string {
 		return m.helpView()
 	case screenAuth:
 		return m.authView()
+	case screenLog:
+		return m.logView()
+	case screenBookmarks:
+		return m.bookmarksView()
 	}
 	return m.listView()
 }
@@ -1008,6 +1275,9 @@ func (m Model) topbarView(accent lipgloss.Color) string {
 			l1 += dimStyle.Render(" ")
 		}
 	}
+	if m.screen == screenLog {
+		return l1 + "\n" + m.logTitleLine(accentStyle)
+	}
 	vs := m.top()
 	l2 := ""
 	if vs != nil {
@@ -1032,6 +1302,24 @@ func (m Model) topbarView(accent lipgloss.Color) string {
 	return l1 + "\n" + l2
 }
 
+// logTitleLine is the topbar's second line while following logs.
+func (m Model) logTitleLine(accentStyle lipgloss.Style) string {
+	f := m.follow
+	l2 := accentStyle.Render(f.title) + dimStyle.Render(fmt.Sprintf("  %d lines", len(f.lines)))
+	if f.dropped > 0 {
+		l2 += dimStyle.Render(fmt.Sprintf(" · %d older dropped", f.dropped))
+	}
+	switch {
+	case f.newCount > 0:
+		l2 += filterStyle.Render(fmt.Sprintf("   ↓ %d new — G to resume", f.newCount))
+	case f.streaming:
+		l2 += okStyle.Render("   ● following")
+	default:
+		l2 += dimStyle.Render("   ○ stopped")
+	}
+	return l2
+}
+
 func (m Model) bottomView() string {
 	if m.mode != modeNormal {
 		return m.input.View()
@@ -1045,9 +1333,14 @@ func (m Model) bottomView() string {
 	} else if m.statusErr {
 		style = errStyle
 	}
-	hints := "enter detail · g download · x ssh · X ssm · c auth · o folder · r refresh · p cloud · ? help · q quit"
-	if m.screen == screenAuth {
+	hints := "enter detail · a action · g download · f follow logs · e export yaml · b save view · x ssh · X ssm · c auth · o folder · r refresh · p cloud · ? help · q quit"
+	switch m.screen {
+	case screenLog:
+		hints = "G bottom · g top · esc stop following"
+	case screenAuth:
 		hints = "r recheck connections · esc return · ↑/↓ scroll"
+	case screenBookmarks:
+		hints = "enter open · x remove · esc return"
 	}
 	return style.Render(" "+msg+" ") + dimStyle.Render("│ "+hints)
 }
@@ -1058,6 +1351,126 @@ func (m Model) detailView() string {
 	header := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("51")).Render(cloud.Trunc(m.detail.Name, maxInt(4, m.width-20))) +
 		dimStyle.Render("  "+m.detail.Kind)
 	return lipgloss.JoinVertical(lipgloss.Left, header, rule, m.viewport.View(), m.bottomView())
+}
+
+func (m Model) logView() string {
+	accent := accentFor(m.catalogs[m.provIdx].ID)
+	rule := lipgloss.NewStyle().Foreground(accent).Render(strings.Repeat("─", m.width))
+	return lipgloss.JoinVertical(lipgloss.Left, m.topbarView(accent), rule, m.viewport.View(), m.bottomView())
+}
+
+// logText renders the buffer as console text, oldest first: one timestamped
+// block per line, long messages wrapped under themselves.
+func (m Model) logText() string {
+	if len(m.follow.lines) == 0 {
+		if m.follow.streaming {
+			return dimStyle.Render("no recent lines — waiting for new ones …")
+		}
+		return dimStyle.Render("no lines received.")
+	}
+	showOrigin := m.mixedOrigin()
+	var b strings.Builder
+	for _, ln := range m.follow.lines {
+		for _, row := range logRows(ln, m.width, showOrigin) {
+			b.WriteString(row)
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// logRowCount is how many screen rows the lines take at the current width.
+func (m Model) logRowCount(lines []cloud.LogLine) int {
+	n, showOrigin := 0, m.mixedOrigin()
+	for _, ln := range lines {
+		n += len(logRows(ln, m.width, showOrigin))
+	}
+	return n
+}
+
+// mixedOrigin reports whether the buffer holds lines from more than one
+// stream or log, in which case every line is tagged with where it came from.
+func (m Model) mixedOrigin() bool {
+	first := ""
+	for _, ln := range m.follow.lines {
+		if ln.Origin == "" {
+			continue
+		}
+		if first == "" {
+			first = ln.Origin
+		} else if ln.Origin != first {
+			return true
+		}
+	}
+	return false
+}
+
+// logRows renders one log line as one or more screen rows: the time, the
+// stream or log it came from (when the view mixes several) and a severity
+// tag, then the full message wrapped under itself. w is the screen width.
+func logRows(ln cloud.LogLine, w int, showOrigin bool) []string {
+	var head strings.Builder
+	head.WriteString(dimStyle.Render(stamp(ln.Time)) + "  ")
+	spare := w - 10 // columns left for the message; tags only while it stays readable
+	if showOrigin && ln.Origin != "" && spare >= 62 {
+		head.WriteString(dimStyle.Render(fmt.Sprintf("%-16s", cloud.Trunc(ln.Origin, 16))) + "  ")
+		spare -= 18
+	}
+	if ln.Severity != "" && spare >= 32 {
+		head.WriteString(sevStyle(ln.Severity).Render(fmt.Sprintf("%-8s", ln.Severity)) + "  ")
+		spare -= 10
+	}
+	prefix := head.String()
+	body := lipgloss.NewStyle().Width(maxInt(w-lipgloss.Width(prefix), 1)).Render(cleanLogText(ln.Message))
+	rows := strings.Split(body, "\n")
+	rows[0] = prefix + rows[0]
+	indent := strings.Repeat(" ", lipgloss.Width(prefix))
+	for i := 1; i < len(rows); i++ {
+		rows[i] = indent + rows[i]
+	}
+	return rows
+}
+
+// stamp renders a log time for the line prefix: just the clock for today's
+// lines, the date too for older history. A zero time renders blank.
+func stamp(t time.Time) string {
+	if t.IsZero() {
+		return "        "
+	}
+	now := time.Now()
+	if y, mo, d := t.Local().Date(); y == now.Year() && mo == now.Month() && d == now.Day() {
+		return t.Format("15:04:05")
+	}
+	return t.Format("01-02 15:04:05")
+}
+
+// sevStyle colors a Cloud Logging severity tag.
+func sevStyle(sev string) lipgloss.Style {
+	switch strings.ToUpper(sev) {
+	case "ERROR", "CRITICAL", "ALERT", "EMERGENCY":
+		return logErrorStyle
+	case "WARNING", "NOTICE":
+		return logWarnStyle
+	case "DEBUG", "DEFAULT":
+		return dimStyle
+	}
+	return lipgloss.NewStyle()
+}
+
+// cleanLogText drops control characters other than newlines from a log
+// message: escape sequences or carriage returns echoed into a log would
+// otherwise corrupt the full-screen layout.
+func cleanLogText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n', r >= 0x20 && r != 0x7f, r > 0x9f:
+			return r
+		case r == '\t':
+			return ' '
+		default:
+			return -1
+		}
+	}, s)
 }
 
 func (m Model) helpView() string {

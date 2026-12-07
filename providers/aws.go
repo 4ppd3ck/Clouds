@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	cwltypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ectypes "github.com/aws/aws-sdk-go-v2/service/ec2/types"
@@ -58,9 +59,9 @@ type ConnectionInfo struct {
 // (demo dataset or the real clouds).
 func BuildAll(opts cloud.Options) []Impl {
 	if opts.Demo {
-		return []Impl{newDemoAWS(), newDemoGCP()}
+		return []Impl{newDemoAWS(), newDemoGCP(), newDemoAzure()}
 	}
-	return []Impl{NewAWS(opts), NewGCP(opts)}
+	return []Impl{NewAWS(opts), NewGCP(opts), NewAzure(opts)}
 }
 
 func orDefault(s, def string) string {
@@ -296,6 +297,29 @@ func (a *AWS) fetchEC2(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 				if i.LaunchTime != nil {
 					launched = cloud.Ago(*i.LaunchTime)
 				}
+				var act *cloud.Action
+				switch state {
+				case "running":
+					act = &cloud.Action{
+						Verb: "stop",
+						Run: func(ctx context.Context, opts cloud.Options) (string, error) {
+							if _, err := ec2.NewFromConfig(a.cfg).StopInstances(ctx, &ec2.StopInstancesInput{InstanceIds: []string{id}}); err != nil {
+								return "", err
+							}
+							return fmt.Sprintf("stop accepted for %s — refresh (r) to see the new state", name), nil
+						},
+					}
+				case "stopped":
+					act = &cloud.Action{
+						Verb: "start",
+						Run: func(ctx context.Context, opts cloud.Options) (string, error) {
+							if _, err := ec2.NewFromConfig(a.cfg).StartInstances(ctx, &ec2.StartInstancesInput{InstanceIds: []string{id}}); err != nil {
+								return "", err
+							}
+							return fmt.Sprintf("start accepted for %s — refresh (r) to see the new state", name), nil
+						},
+					}
+				}
 				out = append(out, cloud.Resource{
 					Kind: "ec2/instance", Name: name, ID: id, Region: a.region(),
 					Fields: []cloud.Field{
@@ -307,6 +331,7 @@ func (a *AWS) fetchEC2(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 						{Key: "LAUNCHED", Value: launched},
 					},
 					Console: fmt.Sprintf("https://console.aws.amazon.com/ec2/home?region=%s#InstanceDetails:instanceId=%s", a.region(), id),
+					Action:  act,
 					Ssh: &cloud.Connect{
 						Label:    "ssh",
 						NeedAuth: true,
@@ -687,13 +712,15 @@ func (a *AWS) fetchLogs(ctx context.Context, opts cloud.Options) ([]cloud.Resour
 				Sub: func(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
 					return a.logEvents(ctx, group)
 				},
+				Tail: a.tailLogGroup(group),
 			})
 		}
 	}
 	return out, nil
 }
 
-func (a *AWS) logEvents(ctx context.Context, group string) ([]cloud.Resource, error) {
+// recentLogEvents returns up to 200 of a log group's most recent events.
+func (a *AWS) recentLogEvents(ctx context.Context, group string) ([]cwltypes.FilteredLogEvent, error) {
 	c := cloudwatchlogs.NewFromConfig(a.cfg)
 	out, err := c.FilterLogEvents(ctx, &cloudwatchlogs.FilterLogEventsInput{
 		LogGroupName: aws.String(group),
@@ -702,26 +729,96 @@ func (a *AWS) logEvents(ctx context.Context, group string) ([]cloud.Resource, er
 	if err != nil {
 		return nil, err
 	}
-	events := out.Events
+	return out.Events, nil
+}
+
+func (a *AWS) logEvents(ctx context.Context, group string) ([]cloud.Resource, error) {
+	events, err := a.recentLogEvents(ctx, group)
+	if err != nil {
+		return nil, err
+	}
 	var rows []cloud.Resource
 	for i := len(events) - 1; i >= 0; i-- { // newest first
-		e := events[i]
-		msg := aws.ToString(e.Message)
-		ts := "-"
-		if e.Timestamp != nil {
-			ts = cloud.FmtTS(time.UnixMilli(*e.Timestamp))
-		}
-		stream := aws.ToString(e.LogStreamName)
-		rows = append(rows, cloud.Resource{
-			Kind: "logs/event", Name: cloud.Trunc(msg, 120), ID: aws.ToString(e.EventId), Region: a.region(),
-			Fields: []cloud.Field{
-				{Key: "TIME", Value: ts},
-				{Key: "STREAM", Value: cloud.Short(stream)},
-			},
-			Detail: fmt.Sprintf("stream:   %s\ntime:     %s\n\n%s", stream, ts, msg),
-		})
+		rows = append(rows, eventResource(events[i], a.region()))
 	}
 	return rows, nil
+}
+
+// eventResource maps one FilterLogEvents hit to a row.
+func eventResource(e cwltypes.FilteredLogEvent, region string) cloud.Resource {
+	msg := aws.ToString(e.Message)
+	ts := "-"
+	if e.Timestamp != nil {
+		ts = cloud.FmtTS(time.UnixMilli(*e.Timestamp))
+	}
+	stream := aws.ToString(e.LogStreamName)
+	return cloud.Resource{
+		Kind: "logs/event", Name: cloud.Trunc(msg, 120), ID: aws.ToString(e.EventId), Region: region,
+		Fields: []cloud.Field{
+			{Key: "TIME", Value: ts},
+			{Key: "STREAM", Value: cloud.Short(stream)},
+		},
+		Detail: fmt.Sprintf("stream:   %s\ntime:     %s\n\n%s", stream, ts, msg),
+	}
+}
+
+// tailLogGroup marks a log group as followable with `f`.
+func (a *AWS) tailLogGroup(group string) *cloud.Tail {
+	return &cloud.Tail{
+		Label: group,
+		Start: func(ctx context.Context, opts cloud.Options, emit func([]cloud.LogLine)) error {
+			return a.followLogEvents(ctx, group, emit)
+		},
+	}
+}
+
+// followLogEvents backs `f` on a log group: the recent events, then newer
+// ones as they arrive (see pollTail).
+func (a *AWS) followLogEvents(ctx context.Context, group string, emit func([]cloud.LogLine)) error {
+	recent := func() (tailPage, error) {
+		events, err := a.recentLogEvents(ctx, group)
+		if err != nil {
+			return tailPage{}, err
+		}
+		return cwlPage(events), nil
+	}
+	since := func(cur streamCursor) (tailPage, error) {
+		// FilterLogEvents pages are oldest first; follow them to the end so
+		// a burst between polls arrives as one batch.
+		c := cloudwatchlogs.NewFromConfig(a.cfg)
+		var events []cwltypes.FilteredLogEvent
+		p := cloudwatchlogs.NewFilterLogEventsPaginator(c, &cloudwatchlogs.FilterLogEventsInput{
+			LogGroupName: aws.String(group),
+			StartTime:    aws.Int64(cur.at.UnixMilli()),
+		})
+		for p.HasMorePages() {
+			page, err := p.NextPage(ctx)
+			if err != nil {
+				return tailPage{}, err
+			}
+			events = append(events, page.Events...)
+		}
+		return cwlPage(events), nil
+	}
+	return pollTail(ctx, recent, since, emit)
+}
+
+// cwlPage maps FilterLogEvents hits (oldest first) to a follow page.
+func cwlPage(events []cwltypes.FilteredLogEvent) tailPage {
+	page := tailPage{}
+	for _, e := range events {
+		at := time.Time{}
+		if e.Timestamp != nil {
+			at = time.UnixMilli(*e.Timestamp)
+		}
+		page.lines = append(page.lines, cloud.LogLine{
+			Time:    at,
+			Origin:  cloud.Short(aws.ToString(e.LogStreamName)),
+			Message: aws.ToString(e.Message),
+		})
+		page.events = append(page.events, cursorEvent{id: aws.ToString(e.EventId), at: at})
+	}
+	return page
 }
 
 func (a *AWS) fetchECS(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {

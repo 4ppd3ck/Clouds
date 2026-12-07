@@ -1,4 +1,4 @@
-// Command clouds is a k9s-style terminal UI for browsing AWS and GCP
+// Command clouds is a k9s-style terminal UI for browsing AWS, GCP, and Azure
 // resources — a single static binary with no runtime dependencies.
 package main
 
@@ -18,6 +18,7 @@ func main() {
 	profile := flag.String("profile", "", "AWS shared-config profile (default: AWS default chain)")
 	region := flag.String("region", "", "AWS region override")
 	project := flag.String("project", "", "GCP project override")
+	subscription := flag.String("subscription", "", "Azure subscription ID override")
 	downloadDir := flag.String("download-dir", "", "download target dir (default: ~/Downloads/clouds)")
 	demo := flag.Bool("demo", false, "explore built-in sample data (no credentials needed)")
 	allRegions := flag.Bool("all-regions", false, "AWS: scan every enabled region instead of just the configured one (S3 is always global)")
@@ -62,10 +63,11 @@ func main() {
 	}
 
 	opts := cloud.Options{
-		Profile:     strOpt(*profile, fileCfg.Profile),
-		Region:      strOpt(*region, fileCfg.Region),
-		Project:     strOpt(*project, fileCfg.Project),
-		ConfigPath:  *configPath,
+		Profile:      strOpt(*profile, fileCfg.Profile),
+		Region:       strOpt(*region, fileCfg.Region),
+		Project:      strOpt(*project, fileCfg.Project),
+		Subscription: strOpt(*subscription, fileCfg.Subscription),
+		ConfigPath:   *configPath,
 		DownloadDir: strOpt(*downloadDir, fileCfg.DownloadDir),
 		SshUser:     fileCfg.SshUser,
 		SshKey:      fileCfg.SshKey,

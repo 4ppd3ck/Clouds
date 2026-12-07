@@ -18,7 +18,7 @@ type providerFailure struct {
 func authContent(connections []providers.ConnectionInfo, failures map[string]providerFailure, opts cloud.Options) string {
 	var b strings.Builder
 	b.WriteString(" CONNECT / AUTH\n\n")
-	b.WriteString("Credentials use the standard AWS and Google provider chains: local config, SSO, environment, or instance identity. Clouds never asks for or stores secret keys.\n\n")
+	b.WriteString("Credentials use the standard AWS, Google, and Azure provider chains: local config, SSO, environment, or instance identity. Clouds never asks for or stores secret keys.\n\n")
 	for _, provider := range connections {
 		fmt.Fprintf(&b, " %s  [%s]\n", strings.ToUpper(provider.Provider), strings.ToUpper(provider.State))
 		fmt.Fprintf(&b, "   %s\n", provider.Summary)
@@ -47,7 +47,8 @@ func authContent(connections []providers.ConnectionInfo, failures map[string]pro
 		}
 	}
 	fmt.Fprintf(&b, " AWS profile: %s\n", profile)
-	b.WriteString(" GCP project: set with --project or `project = ...` in the Clouds config.\n\n")
+	b.WriteString(" GCP project: set with --project or `project = ...` in the Clouds config.\n")
+	b.WriteString(" Azure subscription: set with --subscription, AZURE_SUBSCRIPTION_ID, or `subscription = ...` in the Clouds config.\n\n")
 	b.WriteString(" After changing credentials, restart Clouds to reload them. Press r for transient request failures. For temporary exports, run `clouds` directly in that same terminal; a Finder-launched app or another terminal will not inherit them.\n\n")
 	b.WriteString(" Keys: r recheck connections · esc return · ? help\n")
 	return b.String()
@@ -76,6 +77,12 @@ func compactConnectionSummary(conn providers.ConnectionInfo) string {
 	case "gcp":
 		for _, field := range fields {
 			if strings.HasPrefix(field, "project=") {
+				return cloud.Trunc(field, 30)
+			}
+		}
+	case "azure":
+		for _, field := range fields {
+			if strings.HasPrefix(field, "sub=") {
 				return cloud.Trunc(field, 30)
 			}
 		}
@@ -113,6 +120,17 @@ func explainProviderFailure(providerID string, err error, opts cloud.Options) pr
 			return providerFailure{Message: message, Next: "Credentials were accepted, but the account may lack this service's IAM role or the API may be disabled."}
 		}
 		return providerFailure{Message: message, Next: "Check the GCP project, service API, IAM access, and network, then press r to retry."}
+	case "azure":
+		if strings.Contains(lower, "no subscriptions") || strings.Contains(lower, "subscription") && strings.Contains(lower, "pin one") {
+			return providerFailure{Message: message, Next: "Pin a subscription with --subscription or AZURE_SUBSCRIPTION_ID, then retry.", Command: "clouds --subscription YOUR_SUBSCRIPTION_ID"}
+		}
+		if strings.Contains(lower, "credential") || strings.Contains(lower, "token") || strings.Contains(lower, "401") || strings.Contains(lower, "unauthenticated") {
+			return providerFailure{Message: message, Next: "Sign in with the Azure CLI or check your AZURE_* environment variables, then restart Clouds.", Command: "az login"}
+		}
+		if strings.Contains(lower, "authorizationfailed") || strings.Contains(lower, "storage blob data reader") || strings.Contains(lower, "access denied") || strings.Contains(lower, "403") {
+			return providerFailure{Message: message, Next: "Credentials were accepted, but the identity may lack the Reader or Storage Blob Data Reader role on this resource."}
+		}
+		return providerFailure{Message: message, Next: "Check the Azure subscription, RBAC permissions, and network, then press r to retry."}
 	default:
 		return providerFailure{Message: message, Next: "Check the provider setup, then retry."}
 	}

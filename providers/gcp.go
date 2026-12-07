@@ -74,7 +74,7 @@ func (g *GCP) Catalog() cloud.Provider {
 			{ID: "bq", Name: "BigQuery Datasets", Fetch: g.fetchBQ},
 			{ID: "pubsub", Name: "Pub/Sub Topics", Fetch: g.fetchPubSub},
 			{ID: "sql", Name: "Cloud SQL Instances", Fetch: g.fetchSQL},
-			{ID: "glogs", Name: "Cloud Logging (last 6h)", Alias: "log", Fetch: g.fetchGLogs},
+			{ID: "glogs", Name: "Cloud Logging", Alias: "log", Fetch: g.fetchGLogs},
 		},
 	}
 }
@@ -230,6 +230,48 @@ func (g *GCP) fetchGCE(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 		return nil, err
 	}
 	return out, nil
+}
+
+// restartRun rolls a new revision of one Cloud Run service from its current
+// configuration: the service is read back and replaced under a fresh
+// revision name — the mechanism `gcloud run services replace` uses. An
+// unchanged spec alone would be a no-op, so the new template name is what
+// makes Cloud Run cut a new immutable revision. Configuration, traffic
+// splits and the container image all round-trip untouched.
+func (g *GCP) restartRun(ctx context.Context, project, name, region string) (string, error) {
+	svc, err := g.runSvc(ctx)
+	if err != nil {
+		return "", err
+	}
+	full := fmt.Sprintf("projects/%s/locations/%s/services/%s", project, region, name)
+	cur, err := svc.Projects.Locations.Services.Get(full).Context(ctx).Do()
+	if err != nil {
+		return "", err
+	}
+	if cur.Spec == nil {
+		return "", fmt.Errorf("service %s has no spec to redeploy", name)
+	}
+	rev := fmt.Sprintf("%s-%s", name, time.Now().UTC().Format("20060102-150405"))
+	tmpl := cur.Spec.Template
+	if tmpl == nil {
+		tmpl = &runapi.RevisionTemplate{}
+	}
+	if tmpl.Metadata == nil {
+		tmpl.Metadata = &runapi.ObjectMeta{}
+	}
+	tmpl.Metadata.Name = rev
+	// Status is server-owned and never sent back; metadata round-trips so
+	// the replace is guarded by the version that was just read.
+	_, err = svc.Projects.Locations.Services.ReplaceService(full, &runapi.Service{
+		ApiVersion: cur.ApiVersion,
+		Kind:       cur.Kind,
+		Metadata:   cur.Metadata,
+		Spec:       cur.Spec,
+	}).Context(ctx).Do()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("restart accepted for %s — new revision %s is rolling out; refresh (r) to watch it", name, rev), nil
 }
 
 // prepareGcloudSsh shells out to the Google Cloud CLI, which handles the
@@ -447,6 +489,15 @@ func (g *GCP) fetchRun(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 				}
 			}
 		}
+		var act *cloud.Action
+		if name != "-" && loc != "-" {
+			act = &cloud.Action{
+				Verb: "restart",
+				Run: func(ctx context.Context, opts cloud.Options) (string, error) {
+					return g.restartRun(ctx, p, name, loc)
+				},
+			}
+		}
 		out = append(out, cloud.Resource{
 			Kind: "run/service", Name: name, ID: uid, Region: loc,
 			Fields: []cloud.Field{
@@ -455,6 +506,7 @@ func (g *GCP) fetchRun(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 				{Key: "URL", Value: cloud.Trunc(url, 48)},
 			},
 			Console: fmt.Sprintf("https://console.cloud.google.com/run/detail/%s/%s/?project=%s", loc, name, p),
+			Action:  act,
 		})
 	}
 	return out, nil
@@ -615,6 +667,9 @@ func (g *GCP) fetchSQL(ctx context.Context, opts cloud.Options) ([]cloud.Resourc
 	return out, nil
 }
 
+// fetchGLogs lists the project's logs. The first row covers all logs so the
+// project-wide entry view stays reachable; Enter drills into recent entries
+// and `f` follows a log live.
 func (g *GCP) fetchGLogs(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
 	p, err := g.requireProject(ctx)
 	if err != nil {
@@ -624,34 +679,150 @@ func (g *GCP) fetchGLogs(ctx context.Context, opts cloud.Options) ([]cloud.Resou
 	if err != nil {
 		return nil, err
 	}
+	out := []cloud.Resource{g.glogRow(p, "")}
+	req := svc.Projects.Logs.List(fmt.Sprintf("projects/%s", p)).PageSize(200)
+	if err := req.Pages(ctx, func(page *logging.ListLogsResponse) error {
+		for _, name := range page.LogNames {
+			if len(out) >= cloud.MaxRows {
+				return nil
+			}
+			out = append(out, g.glogRow(p, name))
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// glogRow builds one row of the Cloud Logging log list; an empty logName is
+// the "(all logs)" row that spans the whole project.
+func (g *GCP) glogRow(project, logName string) cloud.Resource {
+	name, id, detail, label := "(all logs)", "projects/"+project, "project:  "+project+"\nscope:    every log in the project", "all logs"
+	if logName != "" {
+		name, id, detail, label = cloud.Short(logName), logName, "log:      "+logName, cloud.Short(logName)
+	}
+	return cloud.Resource{
+		Kind: "glog/log", Name: name, ID: id, Detail: detail,
+		Sub: func(ctx context.Context, opts cloud.Options) ([]cloud.Resource, error) {
+			return g.logEntries(ctx, project, logName)
+		},
+		Tail: g.tailLog(label, project, logName),
+	}
+}
+
+// logEntries lists the last 6h of entries, newest first, for one log — or
+// the whole project when logName is empty.
+func (g *GCP) logEntries(ctx context.Context, project, logName string) ([]cloud.Resource, error) {
 	cutoff := time.Now().UTC().Add(-6 * time.Hour).Format("2006-01-02T15:04:05Z")
-	resp, err := svc.Entries.List(&logging.ListLogEntriesRequest{
-		ResourceNames: []string{fmt.Sprintf("projects/%s", p)},
-		Filter:        fmt.Sprintf("timestamp >= %q", cutoff),
-		OrderBy:       "timestamp desc",
-		PageSize:      100,
-	}).Context(ctx).Do()
+	resp, err := g.listEntries(ctx, project, logName, fmt.Sprintf("timestamp >= %q", cutoff), 100, "", "timestamp desc")
 	if err != nil {
 		return nil, err
 	}
-	var out []cloud.Resource
+	out := make([]cloud.Resource, 0, len(resp.Entries))
 	for _, e := range resp.Entries {
-		msg := entryMessage(e)
-		ts := e.Timestamp
-		if t, err := time.Parse(time.RFC3339, e.Timestamp); err == nil {
-			ts = t.Local().Format("2006-01-02 15:04:05")
-		}
-		out = append(out, cloud.Resource{
-			Kind: "log/entry", Name: cloud.Trunc(msg, 120), ID: e.InsertId,
-			Fields: []cloud.Field{
-				{Key: "TIME", Value: ts},
-				{Key: "SEVERITY", Value: e.Severity},
-				{Key: "LOG", Value: cloud.Short(e.LogName)},
-			},
-			Detail: fmt.Sprintf("log:      %s\ntime:     %s\nseverity: %s\n\n%s", e.LogName, ts, e.Severity, msg),
-		})
+		out = append(out, entryResource(e))
 	}
 	return out, nil
+}
+
+// listEntries runs one Entries.List page. filter is combined with a logName
+// constraint when one is set; order is "timestamp asc" or "timestamp desc".
+func (g *GCP) listEntries(ctx context.Context, project, logName, filter string, pageSize int64, pageToken, order string) (*logging.ListLogEntriesResponse, error) {
+	svc, err := g.loggingSvc(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if logName != "" {
+		if filter != "" {
+			filter += " AND "
+		}
+		filter += fmt.Sprintf("logName = %q", logName)
+	}
+	req := &logging.ListLogEntriesRequest{
+		ResourceNames: []string{fmt.Sprintf("projects/%s", project)},
+		Filter:        filter,
+		OrderBy:       order,
+		PageSize:      pageSize,
+		PageToken:     pageToken,
+	}
+	return svc.Entries.List(req).Context(ctx).Do()
+}
+
+// entryResource maps one Cloud Logging entry to a row.
+func entryResource(e *logging.LogEntry) cloud.Resource {
+	msg := entryMessage(e)
+	ts := e.Timestamp
+	if t, err := time.Parse(time.RFC3339, e.Timestamp); err == nil {
+		ts = t.Local().Format("2006-01-02 15:04:05")
+	}
+	return cloud.Resource{
+		Kind: "log/entry", Name: cloud.Trunc(msg, 120), ID: e.InsertId,
+		Fields: []cloud.Field{
+			{Key: "TIME", Value: ts},
+			{Key: "SEVERITY", Value: e.Severity},
+			{Key: "LOG", Value: cloud.Short(e.LogName)},
+		},
+		Detail: fmt.Sprintf("log:      %s\ntime:     %s\nseverity: %s\n\n%s", e.LogName, ts, e.Severity, msg),
+	}
+}
+
+// tailLog marks a log (or, with an empty logName, the whole project) as
+// followable with `f`.
+func (g *GCP) tailLog(label, project, logName string) *cloud.Tail {
+	return &cloud.Tail{
+		Label: label,
+		Start: func(ctx context.Context, opts cloud.Options, emit func([]cloud.LogLine)) error {
+			return g.followEntries(ctx, project, logName, emit)
+		},
+	}
+}
+
+// followEntries backs `f` on the log list: the recent entries, then newer
+// ones as they arrive (see pollTail).
+func (g *GCP) followEntries(ctx context.Context, project, logName string, emit func([]cloud.LogLine)) error {
+	recent := func() (tailPage, error) {
+		cutoff := time.Now().UTC().Add(-6 * time.Hour).Format("2006-01-02T15:04:05Z")
+		resp, err := g.listEntries(ctx, project, logName, fmt.Sprintf("timestamp >= %q", cutoff), 100, "", "timestamp desc")
+		if err != nil {
+			return tailPage{}, err
+		}
+		return reversePage(gcpPage(resp.Entries, logName == "")), nil
+	}
+	since := func(cur streamCursor) (tailPage, error) {
+		filter := fmt.Sprintf("timestamp >= %q", cur.stamp())
+		page, token := tailPage{}, ""
+		for {
+			resp, err := g.listEntries(ctx, project, logName, filter, 100, token, "timestamp asc")
+			if err != nil {
+				return tailPage{}, err
+			}
+			next := gcpPage(resp.Entries, logName == "")
+			page.lines = append(page.lines, next.lines...)
+			page.events = append(page.events, next.events...)
+			token = resp.NextPageToken
+			if token == "" {
+				return page, nil
+			}
+		}
+	}
+	return pollTail(ctx, recent, since, emit)
+}
+
+// gcpPage maps Cloud Logging entries (in the order the API returned them)
+// to a follow page. A project-wide follow tags each line with its log.
+func gcpPage(entries []*logging.LogEntry, withOrigin bool) tailPage {
+	page := tailPage{}
+	for _, e := range entries {
+		at, _ := time.Parse(time.RFC3339, e.Timestamp)
+		line := cloud.LogLine{Time: at, Severity: e.Severity, Message: entryMessage(e)}
+		if withOrigin {
+			line.Origin = cloud.Short(e.LogName)
+		}
+		page.lines = append(page.lines, line)
+		page.events = append(page.events, cursorEvent{id: e.InsertId, at: at, raw: e.Timestamp})
+	}
+	return page
 }
 
 func entryMessage(e *logging.LogEntry) string {

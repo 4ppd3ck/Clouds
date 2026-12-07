@@ -20,15 +20,17 @@ const MaxRows = 1000
 
 // Options carries configuration resolved once at startup.
 type Options struct {
-	Profile     string // AWS shared-config profile ("" -> default chain)
-	Region      string // AWS region override
-	Project     string // GCP project ("" -> env / metadata)
-	ConfigPath  string // optional explicit Clouds config path
-	DownloadDir string // where `g` downloads go ("" -> ~/Downloads/clouds)
-	SshUser     string // default login name for `x` ("" -> ask every time)
-	SshKey      string // default key path for `x` ("" -> agent / ssh config)
-	Demo        bool   // browse built-in sample data (no credentials)
-	AllRegions  bool   // AWS: scan every enabled region, not just the configured one
+	Profile      string     // AWS shared-config profile ("" -> default chain)
+	Region       string     // AWS region override
+	Project      string     // GCP project ("" -> env / metadata)
+	Subscription string     // Azure subscription id ("" -> env / first listable)
+	ConfigPath   string     // optional explicit Clouds config path
+	DownloadDir  string     // where `g` downloads go ("" -> ~/Downloads/clouds)
+	SshUser      string     // default login name for `x` ("" -> ask every time)
+	SshKey       string     // default key path for `x` ("" -> agent / ssh config)
+	Demo         bool       // browse built-in sample data (no credentials)
+	AllRegions   bool       // AWS: scan every enabled region, not just the configured one
+	Bookmarks    []Bookmark // saved views loaded from the config file
 }
 
 // Field is one extra key/value column rendered next to Name and ID.
@@ -67,6 +69,38 @@ type Connect struct {
 	Prepare  ConnectFunc
 }
 
+// LogLine is one event in a followed log stream.
+type LogLine struct {
+	Time     time.Time
+	Severity string // as the cloud reports it ("" -> the source has no levels)
+	Origin   string // stream or log the line came from ("" -> not applicable)
+	Message  string // the full message; may span several lines
+}
+
+// TailFunc streams a resource's log lines. It blocks: it emits the recent
+// history first and then batches of new lines (oldest first) on emit, until
+// ctx is cancelled (returns nil) or the stream fails (returns the error).
+type TailFunc func(ctx context.Context, opts Options, emit func([]LogLine)) error
+
+// Tail marks a resource as live-followable with the `f` key.
+type Tail struct {
+	Label string // what is being followed, shown in status text
+	Start TailFunc
+}
+
+// ActionFunc performs one mutating operation on a resource (start, stop,
+// restart, ...). It runs off the UI thread; the returned string is the
+// status line shown when it succeeds.
+type ActionFunc func(ctx context.Context, opts Options) (string, error)
+
+// Action marks a resource as supporting one mutating operation with the `a`
+// key. The UI names the exact target and asks the user to type Verb before
+// Run executes.
+type Action struct {
+	Verb string // the operation's name, also the word typed to confirm it
+	Run  ActionFunc
+}
+
 // SubFunc lazily loads the resources nested under one (S3 objects, ECS
 // services, log events, ...). The TUI drills down with Enter.
 type SubFunc func(ctx context.Context, opts Options) ([]Resource, error)
@@ -82,6 +116,8 @@ type Resource struct {
 	Detail   string // extra text shown on Enter
 	Sub      SubFunc
 	Download *Download
+	Tail     *Tail    // `f` — live log following
+	Action   *Action  // `a` — start/stop/restart, confirmed first
 	Ssh      *Connect // `x` — shell access (ssh, gcloud compute ssh)
 	Ssm      *Connect // `X` — AWS Systems Manager Session Manager
 }
